@@ -21,7 +21,7 @@ bash run_module.sh
 * `01-summary.Rmd`: Identify primary & recurrent TEJs in PBTA, and generate summary plots 
 * `02-splice-site-annotation.Rmd`: Annotate all TEJs to transcript isoforms, exons, and introns when annotation exists
 * `03-create-recurrent-tej-cpm-matrix.R`: create PBTA TEJ CPM matrix
-* `04-create-control-tej-cpm-matrix.R`: create control cohort TEJ CPM matrix, using control samples defined in `../00-create-cohort-histologies/results/control-cohort-histologies.tsv`
+* `04-create-control-tej-cpm-matrix.R`: create control cohort TEJ CPM matrix, using control samples defined in `../00-create-cohort-histologies/results/control-cohort-histologies.tsv`. Reads the cohort-filtered control rMATS parquet files written by `01-ctrl-rmats-processing` (`results/ctrl-cohort-filtered-rmats/`), so module 01 must be run first
 * `05-tej-functional-summary.Rmd`: assess number of TEJs associated with protein pfam and extracellular domains. 
 * `06-generate-tej-psi-matrix.Rmd`: extract PSIs for all TEJ-associated splice events and save as matrix. 
 
@@ -70,12 +70,13 @@ bash run_module.sh
 ├── results
 │   ├── all-tumor-enriched-oncofetal-splice-junctions-annotated.tsv.gz
 │   ├── recurrent-primary-tej-associated-splice-events.tsv
-│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.rds
+│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.parquet
 │   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated-domain-updated.tsv.gz
 │   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated.tsv.gz
 │   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions.tsv.gz
-│   ├── tumor-enriched-oncofetal-splice-junction-cpm-ctrls.rds
-│   ├── tumor-enriched-oncofetal-splice-junction-cpm.rds
+│   ├── tumor-enriched-oncofetal-splice-junction-cpm-ctrls.parquet
+│   ├── tumor-enriched-oncofetal-splice-junction-cpm-combat-corrected.parquet
+│   ├── tumor-enriched-oncofetal-splice-junction-cpm.parquet
 │   └── tumor-enriched-oncofetal-splice-junctions-cohort-filtered.tsv.gz
 ├── run_module.sh
 └── util

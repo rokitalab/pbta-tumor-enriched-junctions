@@ -15,7 +15,7 @@ params:
 
 ### Script objectives
 * Obtains differential splice event associated with each TEJ 
-* Loads rMATS files to obtain PSIs (IncLevel1 values) for each TEJ-associated splice event
+* Loads cohort-filtered PBTA rMATS parquet files (from `02-pbta-junction-processing`) to obtain PSIs (IncLevel1 values) for each TEJ-associated splice event
 * Merges PSIs and generates PSI matrix  
 
 load necessary packages
@@ -52,6 +52,11 @@ splice_event_file <- file.path(root_dir, "analyses",
                                "results",
                                "tumor-enriched-oncofetal-junction-diff-splice-event-annotation.tsv.gz")
 
+cohort_rmats_dir <- file.path(root_dir, "analyses",
+                              "02-pbta-junction-processing",
+                              "results",
+                              "pbta-cohort-rmats")
+
 cohort_hist_file <- file.path(root_dir, 
                               "analyses",
                               "00-create-cohort-histologies",
@@ -73,38 +78,65 @@ tej_splice_event_key <- read_tsv(splice_event_file) %>%
   distinct(junction, .keep_all = TRUE)
 ```
 
-Obtain splice event PSIs from each PBTA rMATS file
+Obtain splice event PSIs from each cohort-filtered PBTA rMATS file
 ```{r}
-a5ss_splice_event_df <- qs2::qs_read(file.path(data_dir,
-                                               "pbta-rmats_merged_raw_A5SS.qs2")) %>% 
-  dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"),
-                splice_id = glue::glue("{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}")) %>%
-  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id,
-                sample_id %in% cohort_hist$Kids_First_Biospecimen_ID) %>%
+# Every splice ID starts with "{chr}:{start}-{end}_", where {end} is the
+# event's longExonEnd/riExonEnd/exonEnd value written unchanged. Filtering on
+# chromosome and that end coordinate while reading the parquet file (with
+# the cohort sample filter) keeps only a small superset of the needed rows;
+# the exact splice_id match is applied after the splice IDs are built.
+key_coords <- tibble(splice_id = unique(as.character(tej_splice_event_key$splice_id))) %>%
+  tidyr::extract(splice_id, into = c("chr", "end"),
+                 regex = "^([^:]+):[^-]+-([^_]+)_", remove = FALSE)
+key_chrs <- unique(key_coords$chr)
+key_ends <- unique(as.numeric(key_coords$end))
+cohort_ids <- unique(cohort_hist$Kids_First_Biospecimen_ID)
+
+# read only needed columns, and rows that may belong to a TEJ splice event
+read_cohort_rmats <- function(event, coord_cols, end_col) {
+  arrow::open_dataset(file.path(cohort_rmats_dir,
+                                glue::glue("pbta-cohort-filtered-rmats_{event}.parquet"))) %>%
+    dplyr::filter(chr %in% key_chrs,
+                  as.numeric(.data[[end_col]]) %in% key_ends,
+                  sample_id %in% cohort_ids) %>%
+    dplyr::select(all_of(c("sample_id", coord_cols, "IncLevel1"))) %>%
+    dplyr::collect()
+}
+
+a5ss_splice_event_df <- read_cohort_rmats("A5SS",
+                                          c("chr", "longExonStart_0base", "longExonEnd",
+                                            "shortES", "shortEE", "flankingES",
+                                            "flankingEE", "strand"),
+                                          end_col = "longExonEnd") %>%
+  dplyr::mutate(splice_id = glue::glue("{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}")) %>%
+  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %>%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
-a3ss_splice_event_df <- qs2::qs_read(file.path(data_dir,
-                                               "pbta-rmats_merged_raw_A3SS.qs2")) %>% 
-  dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"),
-                splice_id = glue::glue("{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}")) %>%
-  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id,
-                sample_id %in% cohort_hist$Kids_First_Biospecimen_ID) %>%
+a3ss_splice_event_df <- read_cohort_rmats("A3SS",
+                                          c("chr", "longExonStart_0base", "longExonEnd",
+                                            "shortES", "shortEE", "flankingES",
+                                            "flankingEE", "strand"),
+                                          end_col = "longExonEnd") %>%
+  dplyr::mutate(splice_id = glue::glue("{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}")) %>%
+  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %>%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
-ri_splice_event_df <- qs2::qs_read(file.path(data_dir,
-                                               "pbta-rmats_merged_raw_RI.qs2")) %>% 
-  dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"),
-                splice_id = glue::glue("{chr}:{riExonStart_0base}-{riExonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}")) %>%
-  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id,
-                sample_id %in% cohort_hist$Kids_First_Biospecimen_ID) %>%
+ri_splice_event_df <- read_cohort_rmats("RI",
+                                        c("chr", "riExonStart_0base", "riExonEnd",
+                                          "upstreamES", "upstreamEE", "downstreamES",
+                                          "downstreamEE", "strand"),
+                                        end_col = "riExonEnd") %>%
+  dplyr::mutate(splice_id = glue::glue("{chr}:{riExonStart_0base}-{riExonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}")) %>%
+  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %>%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
-se_splice_event_df <- qs2::qs_read(file.path(data_dir,
-                                               "pbta-rmats_merged_raw_SE.qs2")) %>% 
-  dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"),
-                splice_id = glue::glue("{chr}:{exonStart_0base + 1}-{exonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}")) %>%
-  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id,
-                sample_id %in% cohort_hist$Kids_First_Biospecimen_ID) %>%
+se_splice_event_df <- read_cohort_rmats("SE",
+                                        c("chr", "exonStart_0base", "exonEnd",
+                                          "upstreamES", "upstreamEE", "downstreamES",
+                                          "downstreamEE", "strand"),
+                                        end_col = "exonEnd") %>%
+  dplyr::mutate(splice_id = glue::glue("{chr}:{exonStart_0base + 1}-{exonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}")) %>%
+  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %>%
   dplyr::select(sample_id, splice_id, IncLevel1)
 ```
 
@@ -125,9 +157,14 @@ write_tsv(tej_splice_event_key,
           file.path(results_dir,
                     "recurrent-primary-tej-associated-splice-events.tsv"))
 
-saveRDS(merged_splice_event_mat,
-          file.path(results_dir,
-                    "recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.rds"))
+# glue-built splice IDs are converted to plain character for parquet
+merged_splice_event_mat <- merged_splice_event_mat %>%
+  dplyr::mutate(splice_id = as.character(splice_id))
+
+arrow::write_parquet(merged_splice_event_mat,
+                     file.path(results_dir,
+                               "recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.parquet"),
+                     compression = "zstd")
 ```
 
 Print session info

@@ -157,3 +157,26 @@ collapse_evodevo_postnatal_groups <- function(mean_mat, sd_mat, group_sizes) {
 
   collapsed_mat
 }
+
+# Read a parquet file, returning the named string columns as R factors.
+# Dictionary-encoding in Arrow before conversion avoids materializing hundreds
+# of millions of R character values, and lets downstream lookups operate on
+# integer codes. Factor levels are the distinct observed values.
+read_parquet_as_factors <- function(file, factor_cols) {
+  tbl <- arrow::read_parquet(file, as_data_frame = FALSE)
+  for (col in factor_cols) {
+    tbl[[col]] <- arrow::call_function("dictionary_encode", tbl[[col]])
+  }
+  df <- as.data.frame(tbl)
+  rm(tbl)
+
+  for (col in factor_cols) {
+    if (!is.factor(df[[col]])) {
+      stop(glue::glue("Column {col} was not converted to a factor."))
+    }
+    if (anyDuplicated(levels(df[[col]]))) {
+      stop(glue::glue("Column {col} has duplicated factor levels."))
+    }
+  }
+  df
+}

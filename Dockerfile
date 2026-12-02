@@ -77,7 +77,8 @@ RUN R -e 'BiocManager::install(c( \
 RUN R -e "remotes::install_github('clauswilke/colorblindr', ref = '1ac3d4d62dad047b68bb66c06cee927a4517d678', dependencies = TRUE)"
 RUN R -e "remotes::install_github('thomasp85/patchwork', ref = '1cb732b129ed6a65774796dc1f618558c7498b66')"
 RUN R -e "remotes::install_github('d3b-center/annoFuseData', ref = '321bc4f6db6e9a21358f0d09297142f6029ac7aa', dependencies = TRUE)"
-RUN R -e "remotes::install_github('qsbase/qs2', ref = '6f835e54eb7d10123051f44894ee1001566094fb', dependencies = TRUE)"
+RUN R -e "remotes::install_github('qsbase/qs2', ref = '6f835e54eb7d10123051f44894ee1001566094fb', dependencies = TRUE, configure.args = '--with-TBB --with-simd=AVX2', force = TRUE)" && \
+    R -e "stopifnot(qs2:::check_TBB())"
 
 # Install arrow for reading/writing parquet files
 RUN R -e "install.packages('arrow')" && \

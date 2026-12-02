@@ -6,12 +6,16 @@ results_dir="$root_dir/analyses/02-pbta-junction-processing/results"
 
 cd "$script_dir" || exit 1
 
-# If normalized junction counts are not available, generate them first.
-if [ -f "$results_dir/pbta-merged-norm-junction-cts.parquet" ]; then
-    echo "Found normalized PBTA junction counts. Proceeding..."
+# If normalized and unfiltered junction counts and cohort-filtered rMATS parquet
+# files are not all available, generate them first. 01-get-junction-counts.R writes the normalized table last, so its
+# presence marks a completed run.
+if [ -f "$results_dir/pbta-merged-norm-junction-cts.parquet" ] && \
+   ls "$results_dir"/pbta-unfiltered-junction-cts/*.parquet >/dev/null 2>&1 && \
+   ls "$results_dir"/pbta-cohort-rmats/*.parquet >/dev/null 2>&1; then
+    echo "Found normalized and unfiltered PBTA junction counts and cohort rMATS files. Proceeding..."
 else
-    echo "Normalized PBTA junction counts do not exist. Running 01-get-junction-counts.R..."
-    Rscript --vanilla 01-get-junction-counts.R
+    echo "PBTA junction counts do not exist. Running 01-get-junction-counts.R..."
+    Rscript --vanilla 01-get-junction-counts.R || exit 1
 fi
 
 # Create the all-PBTA junction CPM matrix.

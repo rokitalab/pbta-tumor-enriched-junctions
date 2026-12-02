@@ -5,12 +5,18 @@
 ## Jan 2026
 
 # This script performs the following:
-# - loads PBTA rMATS files 
+# - loads PBTA rMATS files (once per event type) for cohort samples
+# - saves cohort-filtered rMATS tables (suffix-free sample IDs, 0-based start
+#   coordinates) as parquet files for downstream modules (04, 05), which then
+#   do not need to read the full qs2 files
 # - pulls splice event junction coordinates and counts
-# - normalizes against rMATS input reads
-# - saves merged, normalized junction expression file
+# - saves the unfiltered cohort junction counts by event type, which
+#   02-create-all-pbta-junction-cpm-matrix.R uses instead of re-reading the
+#   rMATS files
+# - normalizes junctions with >= 3 reads against rMATS input reads
+# - saves merged, normalized junction expression file and junction annotation
 
-# Load libraries 
+# Load libraries
 library(tidyverse)
 library(qs2)
 library(stringr)
@@ -23,22 +29,23 @@ analysis_dir <- file.path(root_dir, "analyses", "02-pbta-junction-processing")
 results_dir <- file.path(analysis_dir, "results")
 
 if (!dir.exists(results_dir)){
-  
+
   dir.create(results_dir)
-  
+
 }
 
 source(file.path(analysis_dir, "util", "rmats-processing-functions.R"))
 
+# Threads used to decompress the qs2 rMATS files (multithreading requires qs2 built with TBB)
+qs_nthreads <- if (qs2:::check_TBB()) 8L else 1L
+
 # Set file paths
-se_file <- file.path(data_dir,
-                     "pbta-rmats_merged_raw_SE.qs2")
-ri_file <- file.path(data_dir,
-                     "pbta-rmats_merged_raw_RI.qs2")
-a3ss_file <- file.path(data_dir,
-                       "pbta-rmats_merged_raw_A3SS.qs2")
-a5ss_file <- file.path(data_dir,
-                       "pbta-rmats_merged_raw_A5SS.qs2")
+rmats_files <- list(
+  "SE" = file.path(data_dir, "pbta-rmats_merged_raw_SE.qs2"),
+  "RI" = file.path(data_dir, "pbta-rmats_merged_raw_RI.qs2"),
+  "A3SS" = file.path(data_dir, "pbta-rmats_merged_raw_A3SS.qs2"),
+  "A5SS" = file.path(data_dir, "pbta-rmats_merged_raw_A5SS.qs2")
+)
 read_file <- file.path(data_dir,
                        "pbta_input_read_counts.tsv")
 
@@ -46,156 +53,162 @@ samples_to_rm_file <- file.path(root_dir, "analyses",
                                 "00-create-cohort-histologies",
                                 "input",
                                 "pbta-rna-high-intron-samples.tsv")
+hist_file <- file.path(root_dir, "analyses",
+                       "00-create-cohort-histologies",
+                       "results",
+                       "cohort-histologies.tsv")
 
-# Load samples to remove (high intronic read count)
+# Output files
+norm_junction_file <- file.path(results_dir,
+                                "pbta-merged-norm-junction-cts.parquet")
+unfiltered_junction_dir <- file.path(results_dir,
+                                     "pbta-unfiltered-junction-cts")
+cohort_rmats_dir <- file.path(results_dir,
+                              "pbta-cohort-rmats")
+
+# Remove previous outputs so a failed run never leaves a stale normalized
+# table next to an incomplete unfiltered junction directory (run_module.sh
+# skips this script when both exist).
+unlink(norm_junction_file)
+unlink(unfiltered_junction_dir, recursive = TRUE)
+unlink(cohort_rmats_dir, recursive = TRUE)
+dir.create(unfiltered_junction_dir)
+dir.create(cohort_rmats_dir)
+
+# Load samples to remove (high intronic read count) and the PBTA cohort
 samples_to_rm <- read_tsv(samples_to_rm_file) %>%
   pull(Kids_First_Biospecimen_ID)
 
+cohort_sample_ids <- read_tsv(hist_file, show_col_types = FALSE) %>%
+  dplyr::pull(Kids_First_Biospecimen_ID) %>%
+  setdiff(samples_to_rm)
+
+print(glue::glue("Retaining {length(cohort_sample_ids)} cohort samples."))
+
+# rMATS columns used by create_junction_df(), and start coordinate columns
+# converted from 0- to 1-based, by event type
+rmats_keep_cols <- list(
+  "SE" = c("sample_id", "geneSymbol", "strand", "chr",
+           "upstreamES", "upstreamEE", "exonStart_0base", "exonEnd",
+           "downstreamES", "downstreamEE",
+           "upstream_to_target_count", "target_to_downstream_count",
+           "upstream_to_downstream_count"),
+  "RI" = c("sample_id", "geneSymbol", "strand", "chr",
+           "upstreamES", "upstreamEE", "downstreamES", "downstreamEE",
+           "upstream_to_intron_count", "intron_to_downstream_count",
+           "upstream_to_downstream_count"),
+  "A3SS" = c("sample_id", "geneSymbol", "strand", "chr",
+             "shortES", "shortEE", "longExonStart_0base", "longExonEnd",
+             "flankingES", "flankingEE",
+             "long_to_flanking_count", "short_to_flanking_count"),
+  "A5SS" = c("sample_id", "geneSymbol", "strand", "chr",
+             "shortES", "shortEE", "longExonStart_0base", "longExonEnd",
+             "flankingES", "flankingEE",
+             "long_to_flanking_count", "short_to_flanking_count")
+)
+# Additional rMATS columns retained in the cohort-filtered parquet files for
+# downstream splice-event analyses (04-tej-differential-splicing,
+# 05-summarize-TEJs/06-generate-tej-psi-matrix.Rmd)
+rmats_cache_extra_cols <- list(
+  "SE" = c("IncLevel1"),
+  "RI" = c("riExonStart_0base", "riExonEnd", "IncLevel1"),
+  "A3SS" = c("IncLevel1"),
+  "A5SS" = c("IncLevel1")
+)
+rmats_start_cols <- list(
+  "SE" = c("exonStart_0base", "upstreamES", "downstreamES"),
+  "RI" = c("upstreamES", "downstreamES"),
+  "A3SS" = c("flankingES", "longExonStart_0base", "shortES"),
+  "A5SS" = c("flankingES", "longExonStart_0base", "shortES")
+)
+
 ### Load rMATS files and prepare junction dfs
 
-# Load rMATS SE results
-print("Loading SE rMATS...")
+# For each event type, build the long-form junction table (one row per
+# inclusion/skipping junction per event and sample) in row chunks. Every chunk
+# is written unfiltered to the event's parquet files for the all-junction CPM
+# matrix, and junctions with >= 3 reads are retained for normalization here.
+# (Filtering junctions to >= 3 reads also removes every event without any
+# junction count >= 3, so no separate event-level filter is needed.)
+extraction_chunk_size <- 1e7
+jc_list <- list()
 
-se_df <- qs2::qs_read(se_file) %>%
-  # retain relevant columns
-  dplyr::select(
-    sample_id, geneSymbol, strand,
-    chr,
-    upstreamES, upstreamEE,
-    exonStart_0base, exonEnd,
-    downstreamES, downstreamEE,
-    upstream_to_target_count,
-    target_to_downstream_count,
-    upstream_to_downstream_count
-  ) %>%
-  # remove suffix from sample ID, convert coordinates to one-based
-  dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"),
-                exonStart_0base = exonStart_0base + 1,
-                upstreamES = upstreamES + 1,
-                downstreamES = downstreamES + 1) %>%
-  # rm low-quality RNA samples, events with low junction counts
-  dplyr::filter(!sample_id %in% samples_to_rm,
-                (upstream_to_target_count >= 3 | target_to_downstream_count >= 3 | upstream_to_downstream_count >= 3))
+for (event in names(rmats_files)) {
 
-# Build the long-form junction table, merging data from:
-# upstream-exon
-# exon-downstream
-# upstream-downstream junctions
-print("Creating SE junction df...")
+  print(glue::glue("Loading {event} rMATS..."))
+  rmats <- qs2::qs_read(rmats_files[[event]], nthreads = qs_nthreads)
+  setDT(rmats)
 
-se_junction_df <- create_junction_df(se_df,
-                                     event_type = "SE") %>%
-  # filter out low junction counts
-  dplyr::filter(junction_ct >= 3)
+  # drop unused columns by reference before any copying
+  cache_cols <- c(rmats_keep_cols[[event]], rmats_cache_extra_cols[[event]])
+  drop_cols <- setdiff(names(rmats), cache_cols)
+  if (length(drop_cols) > 0) rmats[, (drop_cols) := NULL]
 
-rm(se_df)
+  # remove suffix from sample ID and retain cohort samples
+  rmats[, sample_id := strip_sample_suffix(sample_id)]
+  rmats <- rmats[sample_id %chin% cohort_sample_ids]
 
-# Load retained intron (RI) rMATS results
-print("Loading RI rMATS...")
-ri_df <- qs2::qs_read(ri_file) %>%
-  #retain relevant columns
-  dplyr::select(
-    sample_id, geneSymbol, strand,
-    chr,
-    upstreamES, upstreamEE,
-    downstreamES, downstreamEE,
-    upstream_to_intron_count,
-    intron_to_downstream_count,
-    upstream_to_downstream_count
-  ) %>%
-  # remove suffix from sample ID, convert coordinates to one-based
-  dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"),
-                upstreamES = upstreamES + 1,
-                downstreamES = downstreamES + 1) %>%
-  dplyr::filter(!sample_id %in% samples_to_rm,
-                (upstream_to_intron_count >= 3 | intron_to_downstream_count >= 3 | upstream_to_downstream_count >= 3))
+  # save cohort-filtered rMATS table (0-based starts, as in the qs2 files)
+  print(glue::glue("Saving cohort-filtered {event} rMATS parquet..."))
+  arrow::write_parquet(
+    rmats,
+    file.path(cohort_rmats_dir,
+              glue::glue("pbta-cohort-filtered-rmats_{event}.parquet")),
+    compression = "zstd"
+  )
 
-# Build the long-form junction table, merging data from:
-# upstream-intron
-# intron-downstream
-# upstream-downstream junctions
-print("Creating RI junction df...")
+  # drop columns only needed downstream, and convert start coordinates to
+  # one-based
+  rmats[, (rmats_cache_extra_cols[[event]]) := NULL]
+  start_cols <- rmats_start_cols[[event]]
+  rmats[, (start_cols) := lapply(.SD, function(x) x + 1), .SDcols = start_cols]
 
-ri_junction_df <- create_junction_df(ri_df,
-                                     event_type = "RI") %>%
-  dplyr::filter(junction_ct >= 3)
+  starts <- seq(1, nrow(rmats), by = extraction_chunk_size)
+  filtered_chunk_list <- list()
 
-rm(ri_df)
+  print(glue::glue("Creating {event} junction df in {length(starts)} chunk(s)..."))
+  for (i in seq_along(starts)) {
+    idx <- starts[[i]]:min(starts[[i]] + extraction_chunk_size - 1, nrow(rmats))
+    chunk_junctions <- create_junction_df(rmats[idx], event_type = event)
 
-# A3SS events, modify sample ID and filter out cell samples
-print("Loading A3SS rMATS...")
-a3ss_df <- qs2::qs_read(a3ss_file) %>%
-  # retain relevenat columns
-  dplyr::select(
-    sample_id, geneSymbol, strand,
-    chr, shortES, shortEE,
-    longExonStart_0base, longExonEnd,
-    flankingES, flankingEE,
-    long_to_flanking_count,
-    short_to_flanking_count
-  ) %>%
-  # remove suffix from sample ID, convert coordinates to one-based
-  dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"),
-                flankingES = flankingES + 1,
-                longExonStart_0base = longExonStart_0base + 1,
-                shortES = shortES + 1) %>%
-  dplyr::filter(!sample_id %in% samples_to_rm,
-                (long_to_flanking_count >= 3 | short_to_flanking_count >= 3))
+    # unfiltered junction counts for 02-create-all-pbta-junction-cpm-matrix.R
+    arrow::write_parquet(
+      chunk_junctions[, .(sample_id, junction, junction_ct)],
+      file.path(unfiltered_junction_dir,
+                sprintf("%s-%04d.parquet", event, i)),
+      compression = "zstd"
+    )
 
-# pivot longer for single row per unique sample & junction
-print("Creating A3SS junction df...")
-a3ss_junction_df <- create_junction_df(a3ss_df,
-                                       event_type = "A3SS") %>%
-  dplyr::filter(junction_ct >= 3)
+    # filter out low junction counts
+    filtered_chunk_list[[i]] <- chunk_junctions[junction_ct >= 3]
+    rm(chunk_junctions)
+  }
 
-rm(a3ss_df)
-
-# A5SS events
-print("Loading A5SS rMATS...")
-a5ss_df <- qs2::qs_read(a5ss_file) %>%
-  # select relevant columns
-  dplyr::select(
-    sample_id, geneSymbol, strand,
-    chr,
-    shortES, shortEE,
-    longExonStart_0base, longExonEnd,
-    flankingES, flankingEE,
-    long_to_flanking_count,
-    short_to_flanking_count
-  ) %>%
-  # remove suffix from sample ID, convert coordinates to one-based
-  dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"),
-                flankingES = flankingES + 1,
-                longExonStart_0base = longExonStart_0base + 1,
-                shortES = shortES + 1) %>%
-  dplyr::filter(!sample_id %in% samples_to_rm,
-                (long_to_flanking_count >= 3 | short_to_flanking_count >= 3))
-
-
-# pivot longer for single row per unique sample & junction
-print("Creating A5SS junction df...")
-a5ss_junction_df <- create_junction_df(a5ss_df,
-                                       event_type = "A5SS") %>%
-  dplyr::filter(junction_ct >= 3)
+  jc_list[[event]] <- rbindlist(filtered_chunk_list)
+  rm(rmats, filtered_chunk_list)
+  gc()
+}
 
 ### Normalize junction counts
 
 # merge junction dfs across event types
-merged_junction_df <- se_junction_df %>%
-  bind_rows(ri_junction_df,
-            a3ss_junction_df,
-            a5ss_junction_df) %>%
-  dplyr::arrange(sample_id, junction)
+merged_junction_df <- rbindlist(jc_list)
+setorder(merged_junction_df, sample_id, junction)
 
 # Load rMATS input read counts to normalize junction counts
 read_cts <- read_tsv(read_file) %>%
   dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"))
 
-# operate on merged junction df in chunks
-n <- nrow(merged_junction_df)
+# operate on merged junction df in ~10M-row chunks. Chunks are split only
+# between samples, so all rows for a sample-junction pair are collapsed
+# together in `generate_norm_junction_mat` (the df is sorted by sample_id).
 chunk_size = 1e7
 
-starts <- seq(1, n, by = chunk_size)
+sample_runs <- rle(merged_junction_df$sample_id)
+sample_chunk_id <- (cumsum(sample_runs$lengths) - sample_runs$lengths) %/% chunk_size + 1
+chunk_idx <- split(seq_len(nrow(merged_junction_df)),
+                   rep(sample_chunk_id, sample_runs$lengths))
+rm(sample_runs, sample_chunk_id)
 
 # create empty list to store junction cpms by chunk
 norm_jc_chunk_list <- list()
@@ -203,60 +216,51 @@ norm_jc_chunk_list <- list()
 # loop through chunks
 print("Normalizing junction counts...")
 system.time({
-  for (i in 1:length(starts)) {
-    
+  for (i in seq_along(chunk_idx)) {
+
     print(glue::glue("processing chunk {i}..."))
-    
-    start <- starts[i]
-    
-    idx <- start:min(start + chunk_size - 1, n)
-    
-    jc_chunk <- merged_junction_df[idx,]
-    
+
+    jc_chunk <- merged_junction_df[chunk_idx[[i]],]
+
     # run `generate_norm_junction_mat` to obtain desired normalized mean cpm matrix
     norm_jc_chunk_list[[i]] <- generate_norm_junction_mat(jc_chunk,
                                                           read_cts,
                                                           group_col = "sample_id")
-    
+
   }
 })
 
 # merge df list
 merged_norm_junction_df <- bind_rows(norm_jc_chunk_list)
-
-# Save merged junction output
-arrow::write_parquet(merged_norm_junction_df,
-             file.path(results_dir,
-                       "pbta-merged-norm-junction-cts.parquet"),
-             compression = "zstd")
+rm(merged_junction_df, norm_jc_chunk_list, chunk_idx)
+gc()
 
 # create junction annotation df
 
 print("creating junction annotation df...")
 system.time({
-  merged_junction_df <- se_junction_df %>%
-    distinct(junction, geneSymbol, strand) %>%
-    bind_rows(ri_junction_df %>%
-                distinct(junction, geneSymbol, strand)) %>%
-    bind_rows(a3ss_junction_df %>%
-                distinct(junction, geneSymbol, strand)) %>%
-    bind_rows(a5ss_junction_df %>%
-                distinct(junction, geneSymbol, strand)) %>%
-    distinct(junction, geneSymbol, strand) %>%
-    # separate coordinates into individual columns
-    dplyr::mutate(
-      chr = unlist(lapply(strsplit(junction, ":|-|_"), function(x) x[[1]])),
-      up_jc_start = unlist(lapply(strsplit(junction, ":|-|_"), function(x) x[[2]])),
-      up_jc_end = unlist(lapply(strsplit(junction, ":|-|_"), function(x) x[[3]])),
-      down_jc_start = unlist(lapply(strsplit(junction, ":|-|_"), function(x) x[[4]])),
-      down_jc_end = unlist(lapply(strsplit(junction, ":|-|_"), function(x) x[[5]])),
-    )
+  junction_annot_df <- rbindlist(lapply(
+    jc_list,
+    function(jc_df) unique(jc_df[, .(junction, geneSymbol, strand)])
+  )) %>%
+    unique()
+
+  # separate coordinates into individual columns, splitting each junction once
+  junction_annot_df[, c("chr", "up_jc_start", "up_jc_end",
+                        "down_jc_start", "down_jc_end") :=
+                      tstrsplit(junction, ":|-|_", keep = 1:5)]
 })
 
 # save junction annotation
-write_tsv(merged_junction_df,
+write_tsv(junction_annot_df,
           file.path(results_dir,
                     "junction-annot.tsv.gz"))
+
+# Save merged junction output last; run_module.sh treats its presence as a
+# completed run of this script.
+arrow::write_parquet(merged_norm_junction_df,
+                     norm_junction_file,
+                     compression = "zstd")
 
 # print session info
 sessionInfo()

@@ -123,6 +123,36 @@ create_target_df <- function(df){
 }
 
 # create data frame of rmats-derived junction counts by sample
+# Build junction ID strings for a long-form junction table carrying
+# chr/up_start/up_end/down_start/down_end coordinate columns.
+# A single dense-rank ordering pass assigns each row an integer coordinate
+# index; IDs are built only on the unique coordinate sets and indexed back onto
+# the rows. This replaces a distinct() + left_join(), whose unique-matching and
+# sorting dominated runtime. Coordinates are cast to integer before pasting so
+# large values never appear in scientific notation.
+add_junction_ids <- function(junction_df){
+  
+  coord_cols <- c("chr", "up_start", "up_end", "down_start", "down_end")
+  
+  coord_idx <- frankv(junction_df, cols = coord_cols, ties.method = "dense")
+  first_row <- !duplicated(coord_idx)
+  coords <- junction_df[first_row, coord_cols, with = FALSE]
+  
+  junction_map <- character(max(coord_idx, 0L))
+  junction_map[coord_idx[first_row]] <- paste0(coords$chr, ":",
+                                               as.integer(coords$up_start), "-",
+                                               as.integer(coords$up_end), "_",
+                                               as.integer(coords$down_start), "-",
+                                               as.integer(coords$down_end))
+  
+  junction_df[, junction := junction_map[coord_idx]]
+  junction_df[, (coord_cols) := NULL]
+  setcolorder(junction_df, c("sample_id", "geneSymbol", "strand", "junction", "junction_ct"))
+  
+  junction_df[]
+  
+}
+
 create_junction_df <- function(df, event_type){
   
   # processing will differ based on event_type
@@ -156,22 +186,7 @@ create_junction_df <- function(df, event_type){
              junction_ct = upstream_to_downstream_count)]
     ))
     
-    jc_map <- junction_df %>%
-      distinct(chr, up_start, up_end,
-               down_start, down_end) %>%
-      dplyr::mutate(up_start = as.integer(up_start),
-                    up_end = as.integer(up_end),
-                    down_start = as.integer(down_start),
-                    down_end = as.integer(down_end)) %>%
-      dplyr::mutate(junction = paste0(chr, ":", up_start, "-", up_end, "_",
-                                      down_start, "-", down_end))
-    
-    junction_df <- junction_df %>%
-      left_join(jc_map) %>%
-      dplyr::select(-chr, -up_start,
-                    -up_end, -down_start,
-                    -down_end) %>%
-      dplyr::select(sample_id, geneSymbol, strand, junction, junction_ct)
+    junction_df <- add_junction_ids(junction_df)
     
   } else if (event_type == "RI"){
     
@@ -203,22 +218,7 @@ create_junction_df <- function(df, event_type){
              junction_ct = upstream_to_downstream_count)]
     ))
     
-    jc_map <- junction_df %>%
-      distinct(chr, up_start, up_end,
-               down_start, down_end) %>%
-      dplyr::mutate(up_start = as.integer(up_start),
-                    up_end = as.integer(up_end),
-                    down_start = as.integer(down_start),
-                    down_end = as.integer(down_end)) %>%
-      dplyr::mutate(junction = paste0(chr, ":", up_start, "-", up_end, "_",
-                                      down_start, "-", down_end))
-    
-    junction_df <- junction_df %>%
-      left_join(jc_map) %>%
-      dplyr::select(-chr, -up_start,
-                    -up_end, -down_start,
-                    -down_end) %>%
-      dplyr::select(sample_id, geneSymbol, strand, junction, junction_ct)
+    junction_df <- add_junction_ids(junction_df)
     
   } else if (event_type == "A3SS"){
     
@@ -243,22 +243,7 @@ create_junction_df <- function(df, event_type){
              junction_ct = short_to_flanking_count)]
     ))
     
-    jc_map <- junction_df %>%
-      distinct(chr, up_start, up_end,
-               down_start, down_end) %>%
-      dplyr::mutate(up_start = as.integer(up_start),
-                    up_end = as.integer(up_end),
-                    down_start = as.integer(down_start),
-                    down_end = as.integer(down_end)) %>%
-      dplyr::mutate(junction = paste0(chr, ":", up_start, "-", up_end, "_",
-                                      down_start, "-", down_end))
-    
-    junction_df <- junction_df %>%
-      left_join(jc_map) %>%
-      dplyr::select(-chr, -up_start,
-                    -up_end, -down_start,
-                    -down_end) %>%
-      dplyr::select(sample_id, geneSymbol, strand, junction, junction_ct)
+    junction_df <- add_junction_ids(junction_df)
     
     
   } else if (event_type == "A5SS"){
@@ -284,22 +269,7 @@ create_junction_df <- function(df, event_type){
              junction_ct = short_to_flanking_count)]
     ))
     
-    jc_map <- junction_df %>%
-      distinct(chr, up_start, up_end,
-               down_start, down_end) %>%
-      dplyr::mutate(up_start = as.integer(up_start),
-                    up_end = as.integer(up_end),
-                    down_start = as.integer(down_start),
-                    down_end = as.integer(down_end)) %>%
-      dplyr::mutate(junction = paste0(chr, ":", up_start, "-", up_end, "_",
-                                      down_start, "-", down_end))
-    
-    junction_df <- junction_df %>%
-      left_join(jc_map) %>%
-      dplyr::select(-chr, -up_start,
-                    -up_end, -down_start,
-                    -down_end) %>%
-      dplyr::select(sample_id, geneSymbol, strand, junction, junction_ct)
+    junction_df <- add_junction_ids(junction_df)
     
   }
   

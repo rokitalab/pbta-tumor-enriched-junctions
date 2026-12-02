@@ -1639,19 +1639,20 @@ objectives</a></li>
 <h3>Script objectives</h3>
 <ul>
 <li>Obtains differential splice event associated with each TEJ</li>
-<li>Loads rMATS files to obtain PSIs (IncLevel1 values) for each
-TEJ-associated splice event</li>
+<li>Loads cohort-filtered PBTA rMATS parquet files (from
+<code>02-pbta-junction-processing</code>) to obtain PSIs (IncLevel1
+values) for each TEJ-associated splice event</li>
 <li>Merges PSIs and generates PSI matrix</li>
 </ul>
 <p>load necessary packages</p>
 <pre class="r"><code>library(tidyverse)</code></pre>
-<pre><code>## ── Attaching core tidyverse packages ───────────────────────────────────────────────────────────────── tidyverse 2.0.0 ──
+<pre><code>## ── Attaching core tidyverse packages ────────────────────────────────────────────────────────────── tidyverse 2.0.0 ──
 ## ✔ dplyr     1.1.4     ✔ readr     2.1.5
 ## ✔ forcats   1.0.0     ✔ stringr   1.5.1
 ## ✔ ggplot2   3.5.1     ✔ tibble    3.2.1
 ## ✔ lubridate 1.9.3     ✔ tidyr     1.3.1
 ## ✔ purrr     1.0.2     
-## ── Conflicts ─────────────────────────────────────────────────────────────────────────────────── tidyverse_conflicts() ──
+## ── Conflicts ──────────────────────────────────────────────────────────────────────────────── tidyverse_conflicts() ──
 ## ✖ dplyr::filter() masks stats::filter()
 ## ✖ dplyr::lag()    masks stats::lag()
 ## ℹ Use the conflicted package (&lt;http://conflicted.r-lib.org/&gt;) to force all conflicts to become errors</code></pre>
@@ -1695,6 +1696,11 @@ splice_event_file &lt;- file.path(root_dir, &quot;analyses&quot;,
                                &quot;results&quot;,
                                &quot;tumor-enriched-oncofetal-junction-diff-splice-event-annotation.tsv.gz&quot;)
 
+cohort_rmats_dir &lt;- file.path(root_dir, &quot;analyses&quot;,
+                              &quot;02-pbta-junction-processing&quot;,
+                              &quot;results&quot;,
+                              &quot;pbta-cohort-rmats&quot;)
+
 cohort_hist_file &lt;- file.path(root_dir, 
                               &quot;analyses&quot;,
                               &quot;00-create-cohort-histologies&quot;,
@@ -1702,17 +1708,17 @@ cohort_hist_file &lt;- file.path(root_dir,
                               &quot;cohort-histologies.tsv&quot;)</code></pre>
 <p>Wrangle data</p>
 <pre class="r"><code>tej_df &lt;- read_tsv(tej_file)</code></pre>
-<pre><code>## Rows: 835789 Columns: 62
-## ── Column specification ─────────────────────────────────────────────────────────────────────────────────────────────────
+<pre><code>## Rows: 851157 Columns: 63
+## ── Column specification ──────────────────────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
-## chr (33): Kids_First_Biospecimen_ID, junction, chr, strand, gene_symbol, jun...
+## chr (34): Kids_First_Biospecimen_ID, junction, chr, strand, gene_symbol, jun...
 ## dbl (29): junction_cpm, gene_tpm, junction_count, min_cpm_fc_all, min_cpm_sn...
 ## 
 ## ℹ Use `spec()` to retrieve the full column specification for this data.
 ## ℹ Specify the column types or set `show_col_types = FALSE` to quiet this message.</code></pre>
 <pre class="r"><code>cohort_hist &lt;- read_tsv(cohort_hist_file)</code></pre>
 <pre><code>## Rows: 1962 Columns: 37
-## ── Column specification ─────────────────────────────────────────────────────────────────────────────────────────────────
+## ── Column specification ──────────────────────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
 ## chr (36): Kids_First_Biospecimen_ID, Kids_First_Participant_ID, cohort, sub_...
 ## dbl  (1): age_at_diagnosis_days
@@ -1725,45 +1731,73 @@ cohort_hist_file &lt;- file.path(root_dir,
   dplyr::count(junction, splice_id, consensus_jc_event_type) %&gt;%
   dplyr::arrange(desc(n)) %&gt;%
   distinct(junction, .keep_all = TRUE)</code></pre>
-<pre><code>## Rows: 2785880 Columns: 11
-## ── Column specification ─────────────────────────────────────────────────────────────────────────────────────────────────
+<pre><code>## Rows: 2333874 Columns: 11
+## ── Column specification ──────────────────────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
 ## chr (8): id, sample_id, junction, splice_id, event_type_sample, type, consen...
 ## dbl (3): psi, mean_dpsi, deviation
 ## 
 ## ℹ Use `spec()` to retrieve the full column specification for this data.
 ## ℹ Specify the column types or set `show_col_types = FALSE` to quiet this message.</code></pre>
-<p>Obtain splice event PSIs from each PBTA rMATS file</p>
-<pre class="r"><code>a5ss_splice_event_df &lt;- qs2::qs_read(file.path(data_dir,
-                                               &quot;pbta-rmats_merged_raw_A5SS.qs2&quot;)) %&gt;% 
-  dplyr::mutate(sample_id = str_remove(sample_id, &quot;_[^_]+$&quot;),
-                splice_id = glue::glue(&quot;{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}&quot;)) %&gt;%
-  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id,
-                sample_id %in% cohort_hist$Kids_First_Biospecimen_ID) %&gt;%
+<p>Obtain splice event PSIs from each cohort-filtered PBTA rMATS
+file</p>
+<pre class="r"><code># Every splice ID starts with &quot;{chr}:{start}-{end}_&quot;, where {end} is the
+# event&#39;s longExonEnd/riExonEnd/exonEnd value written unchanged. Filtering on
+# chromosome and that end coordinate while reading the parquet file (with
+# the cohort sample filter) keeps only a small superset of the needed rows;
+# the exact splice_id match is applied after the splice IDs are built.
+key_coords &lt;- tibble(splice_id = unique(as.character(tej_splice_event_key$splice_id))) %&gt;%
+  tidyr::extract(splice_id, into = c(&quot;chr&quot;, &quot;end&quot;),
+                 regex = &quot;^([^:]+):[^-]+-([^_]+)_&quot;, remove = FALSE)
+key_chrs &lt;- unique(key_coords$chr)
+key_ends &lt;- unique(as.numeric(key_coords$end))
+cohort_ids &lt;- unique(cohort_hist$Kids_First_Biospecimen_ID)
+
+# read only needed columns, and rows that may belong to a TEJ splice event
+read_cohort_rmats &lt;- function(event, coord_cols, end_col) {
+  arrow::open_dataset(file.path(cohort_rmats_dir,
+                                glue::glue(&quot;pbta-cohort-filtered-rmats_{event}.parquet&quot;))) %&gt;%
+    dplyr::filter(chr %in% key_chrs,
+                  as.numeric(.data[[end_col]]) %in% key_ends,
+                  sample_id %in% cohort_ids) %&gt;%
+    dplyr::select(all_of(c(&quot;sample_id&quot;, coord_cols, &quot;IncLevel1&quot;))) %&gt;%
+    dplyr::collect()
+}
+
+a5ss_splice_event_df &lt;- read_cohort_rmats(&quot;A5SS&quot;,
+                                          c(&quot;chr&quot;, &quot;longExonStart_0base&quot;, &quot;longExonEnd&quot;,
+                                            &quot;shortES&quot;, &quot;shortEE&quot;, &quot;flankingES&quot;,
+                                            &quot;flankingEE&quot;, &quot;strand&quot;),
+                                          end_col = &quot;longExonEnd&quot;) %&gt;%
+  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}&quot;)) %&gt;%
+  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %&gt;%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
-a3ss_splice_event_df &lt;- qs2::qs_read(file.path(data_dir,
-                                               &quot;pbta-rmats_merged_raw_A3SS.qs2&quot;)) %&gt;% 
-  dplyr::mutate(sample_id = str_remove(sample_id, &quot;_[^_]+$&quot;),
-                splice_id = glue::glue(&quot;{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}&quot;)) %&gt;%
-  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id,
-                sample_id %in% cohort_hist$Kids_First_Biospecimen_ID) %&gt;%
+a3ss_splice_event_df &lt;- read_cohort_rmats(&quot;A3SS&quot;,
+                                          c(&quot;chr&quot;, &quot;longExonStart_0base&quot;, &quot;longExonEnd&quot;,
+                                            &quot;shortES&quot;, &quot;shortEE&quot;, &quot;flankingES&quot;,
+                                            &quot;flankingEE&quot;, &quot;strand&quot;),
+                                          end_col = &quot;longExonEnd&quot;) %&gt;%
+  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}&quot;)) %&gt;%
+  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %&gt;%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
-ri_splice_event_df &lt;- qs2::qs_read(file.path(data_dir,
-                                               &quot;pbta-rmats_merged_raw_RI.qs2&quot;)) %&gt;% 
-  dplyr::mutate(sample_id = str_remove(sample_id, &quot;_[^_]+$&quot;),
-                splice_id = glue::glue(&quot;{chr}:{riExonStart_0base}-{riExonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}&quot;)) %&gt;%
-  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id,
-                sample_id %in% cohort_hist$Kids_First_Biospecimen_ID) %&gt;%
+ri_splice_event_df &lt;- read_cohort_rmats(&quot;RI&quot;,
+                                        c(&quot;chr&quot;, &quot;riExonStart_0base&quot;, &quot;riExonEnd&quot;,
+                                          &quot;upstreamES&quot;, &quot;upstreamEE&quot;, &quot;downstreamES&quot;,
+                                          &quot;downstreamEE&quot;, &quot;strand&quot;),
+                                        end_col = &quot;riExonEnd&quot;) %&gt;%
+  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{riExonStart_0base}-{riExonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}&quot;)) %&gt;%
+  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %&gt;%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
-se_splice_event_df &lt;- qs2::qs_read(file.path(data_dir,
-                                               &quot;pbta-rmats_merged_raw_SE.qs2&quot;)) %&gt;% 
-  dplyr::mutate(sample_id = str_remove(sample_id, &quot;_[^_]+$&quot;),
-                splice_id = glue::glue(&quot;{chr}:{exonStart_0base + 1}-{exonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}&quot;)) %&gt;%
-  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id,
-                sample_id %in% cohort_hist$Kids_First_Biospecimen_ID) %&gt;%
+se_splice_event_df &lt;- read_cohort_rmats(&quot;SE&quot;,
+                                        c(&quot;chr&quot;, &quot;exonStart_0base&quot;, &quot;exonEnd&quot;,
+                                          &quot;upstreamES&quot;, &quot;upstreamEE&quot;, &quot;downstreamES&quot;,
+                                          &quot;downstreamEE&quot;, &quot;strand&quot;),
+                                        end_col = &quot;exonEnd&quot;) %&gt;%
+  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{exonStart_0base + 1}-{exonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}&quot;)) %&gt;%
+  dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %&gt;%
   dplyr::select(sample_id, splice_id, IncLevel1)</code></pre>
 <p>Create splice event PSI matrix</p>
 <pre class="r"><code>merged_splice_event_mat &lt;- se_splice_event_df %&gt;%
@@ -1778,9 +1812,14 @@ se_splice_event_df &lt;- qs2::qs_read(file.path(data_dir,
           file.path(results_dir,
                     &quot;recurrent-primary-tej-associated-splice-events.tsv&quot;))
 
-saveRDS(merged_splice_event_mat,
-          file.path(results_dir,
-                    &quot;recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.rds&quot;))</code></pre>
+# glue-built splice IDs are converted to plain character for parquet
+merged_splice_event_mat &lt;- merged_splice_event_mat %&gt;%
+  dplyr::mutate(splice_id = as.character(splice_id))
+
+arrow::write_parquet(merged_splice_event_mat,
+                     file.path(results_dir,
+                               &quot;recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.parquet&quot;),
+                     compression = &quot;zstd&quot;)</code></pre>
 <p>Print session info</p>
 <pre class="r"><code>sessionInfo()</code></pre>
 <pre><code>## R version 4.4.0 (2024-04-24)
@@ -1812,20 +1851,20 @@ saveRDS(merged_splice_event_mat,
 ## [13] ggplot2_3.5.1     tidyverse_2.0.0  
 ## 
 ## loaded via a namespace (and not attached):
-##  [1] gtable_0.3.5       xfun_0.44          bslib_0.7.0        rstatix_0.7.2     
-##  [5] tzdb_0.4.0         vctrs_0.6.5        tools_4.4.0        generics_0.1.3    
-##  [9] parallel_4.4.0     fansi_1.0.6        pkgconfig_2.0.3    RcppParallel_5.1.7
-## [13] lifecycle_1.0.4    compiler_4.4.0     munsell_0.5.1      carData_3.0-5     
-## [17] htmltools_0.5.8.1  sass_0.4.9         yaml_2.3.8         pillar_1.9.0      
-## [21] car_3.1-2          crayon_1.5.2       jquerylib_0.1.4    cachem_1.1.0      
-## [25] abind_1.4-5        qs2_0.1.5          tidyselect_1.2.1   digest_0.6.35     
-## [29] stringi_1.8.4      rprojroot_2.0.4    fastmap_1.2.0      grid_4.4.0        
-## [33] colorspace_2.1-0   cli_3.6.2          magrittr_2.0.3     utf8_1.2.4        
-## [37] broom_1.0.6        withr_3.0.0        scales_1.3.0       backports_1.5.0   
-## [41] bit64_4.0.5        timechange_0.3.0   rmarkdown_2.27     bit_4.0.5         
-## [45] ggsignif_0.6.4     hms_1.1.3          stringfish_0.16.0  evaluate_0.24.0   
-## [49] knitr_1.47         rlang_1.1.4        Rcpp_1.0.12        glue_1.7.0        
-## [53] vroom_1.6.5        jsonlite_1.8.8     R6_2.5.1</code></pre>
+##  [1] sass_0.4.9        utf8_1.2.4        generics_0.1.3    rstatix_0.7.2    
+##  [5] stringi_1.8.4     hms_1.1.3         digest_0.6.35     magrittr_2.0.3   
+##  [9] evaluate_0.24.0   grid_4.4.0        timechange_0.3.0  fastmap_1.2.0    
+## [13] rprojroot_2.0.4   jsonlite_1.8.8    backports_1.5.0   fansi_1.0.6      
+## [17] scales_1.3.0      jquerylib_0.1.4   abind_1.4-5       cli_3.6.2        
+## [21] crayon_1.5.2      rlang_1.1.4       bit64_4.0.5       munsell_0.5.1    
+## [25] withr_3.0.0       cachem_1.1.0      yaml_2.3.8        parallel_4.4.0   
+## [29] tools_4.4.0       tzdb_0.4.0        ggsignif_0.6.4    colorspace_2.1-0 
+## [33] assertthat_0.2.1  broom_1.0.6       vctrs_0.6.5       R6_2.5.1         
+## [37] lifecycle_1.0.4   bit_4.0.5         car_3.1-2         vroom_1.6.5      
+## [41] arrow_16.1.0      pkgconfig_2.0.3   pillar_1.9.0      bslib_0.7.0      
+## [45] gtable_0.3.5      glue_1.7.0        xfun_0.44         tidyselect_1.2.1 
+## [49] knitr_1.47        htmltools_0.5.8.1 rmarkdown_2.27    carData_3.0-5    
+## [53] compiler_4.4.0</code></pre>
 </div>
 
 

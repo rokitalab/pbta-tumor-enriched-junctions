@@ -5,12 +5,14 @@
 ## Jan 2026
 
 # This script performs the following:
-# - loads brain cell type rMATS files 
-# - pulls splice event junction and target coordinates and normalizes against rMATS input reads
-# - calculates mean junction/target normalized counts per cell type
+# - loads cohort-filtered control rMATS parquet files (written by
+#   01-ctrl-rmats-processing), reading only rows for recurrent TEJ genes and
+#   control cohort samples
+# - pulls splice event junction coordinates and normalizes against rMATS input reads
+# - saves a per-sample control TEJ CPM matrix
 
 library(tidyverse)
-library(qs2)
+library(arrow)
 library(stringr)
 library(data.table)
 
@@ -25,51 +27,57 @@ source(file.path(analysis_dir,
 
 # Set file paths
 
+# cohort-filtered control rMATS tables (suffix-free sample IDs, 0-based starts)
+ctrl_rmats_dir <- file.path(root_dir, "analyses",
+                            "01-ctrl-rmats-processing",
+                            "results",
+                            "ctrl-cohort-filtered-rmats")
+
 # GTEx
-gtex_se_file <- file.path(data_dir,
-                          "gtex-rmats_merged_raw_SE.qs2")
-gtex_ri_file <- file.path(data_dir,
-                          "gtex-rmats_merged_raw_RI.qs2")
-gtex_a3ss_file <- file.path(data_dir,
-                            "gtex-rmats_merged_raw_A3SS.qs2")
-gtex_a5ss_file <- file.path(data_dir,
-                            "gtex-rmats_merged_raw_A5SS.qs2")
+gtex_se_file <- file.path(ctrl_rmats_dir,
+                          "gtex-cohort-filtered-rmats_SE.parquet")
+gtex_ri_file <- file.path(ctrl_rmats_dir,
+                          "gtex-cohort-filtered-rmats_RI.parquet")
+gtex_a3ss_file <- file.path(ctrl_rmats_dir,
+                            "gtex-cohort-filtered-rmats_A3SS.parquet")
+gtex_a5ss_file <- file.path(ctrl_rmats_dir,
+                            "gtex-cohort-filtered-rmats_A5SS.parquet")
 gtex_read_file <- file.path(data_dir,
                             "gtex_input_read_counts.tsv")
 
 # Evo-devo
-evodevo_se_file <- file.path(data_dir,
-                             "evodevo-rmats_merged_raw_SE.qs2")
-evodevo_ri_file <- file.path(data_dir,
-                             "evodevo-rmats_merged_raw_RI.qs2")
-evodevo_a3ss_file <- file.path(data_dir,
-                               "evodevo-rmats_merged_raw_A3SS.qs2")
-evodevo_a5ss_file <- file.path(data_dir,
-                               "evodevo-rmats_merged_raw_A5SS.qs2")
+evodevo_se_file <- file.path(ctrl_rmats_dir,
+                             "evodevo-cohort-filtered-rmats_SE.parquet")
+evodevo_ri_file <- file.path(ctrl_rmats_dir,
+                             "evodevo-cohort-filtered-rmats_RI.parquet")
+evodevo_a3ss_file <- file.path(ctrl_rmats_dir,
+                               "evodevo-cohort-filtered-rmats_A3SS.parquet")
+evodevo_a5ss_file <- file.path(ctrl_rmats_dir,
+                               "evodevo-cohort-filtered-rmats_A5SS.parquet")
 evodevo_read_file <- file.path(data_dir,
                                "evodevo_input_read_counts.tsv")
 
 # Pediatric brain 
-pedbrain_se_file <- file.path(data_dir,
-                              "normal_ped_brain-rmats_merged_raw_SE.qs2")
-pedbrain_ri_file <- file.path(data_dir,
-                              "normal_ped_brain-rmats_merged_raw_RI.qs2")
-pedbrain_a3ss_file <- file.path(data_dir,
-                                "normal_ped_brain-rmats_merged_raw_A3SS.qs2")
-pedbrain_a5ss_file <- file.path(data_dir,
-                                "normal_ped_brain-rmats_merged_raw_A5SS.qs2")
+pedbrain_se_file <- file.path(ctrl_rmats_dir,
+                              "normal_ped_brain-cohort-filtered-rmats_SE.parquet")
+pedbrain_ri_file <- file.path(ctrl_rmats_dir,
+                              "normal_ped_brain-cohort-filtered-rmats_RI.parquet")
+pedbrain_a3ss_file <- file.path(ctrl_rmats_dir,
+                                "normal_ped_brain-cohort-filtered-rmats_A3SS.parquet")
+pedbrain_a5ss_file <- file.path(ctrl_rmats_dir,
+                                "normal_ped_brain-cohort-filtered-rmats_A5SS.parquet")
 pedbrain_read_file <- file.path(data_dir,
                                 "normal_ped_brain_input_read_counts.tsv")
 
 # cell type
-celltype_se_file <- file.path(data_dir,
-                              "brain_cell_type-rmats_merged_raw_SE.qs2")
-celltype_ri_file <- file.path(data_dir,
-                              "brain_cell_type-rmats_merged_raw_RI.qs2")
-celltype_a3ss_file <- file.path(data_dir,
-                                "brain_cell_type-rmats_merged_raw_A3SS.qs2")
-celltype_a5ss_file <- file.path(data_dir,
-                                "brain_cell_type-rmats_merged_raw_A5SS.qs2")
+celltype_se_file <- file.path(ctrl_rmats_dir,
+                              "brain_cell_type-cohort-filtered-rmats_SE.parquet")
+celltype_ri_file <- file.path(ctrl_rmats_dir,
+                              "brain_cell_type-cohort-filtered-rmats_RI.parquet")
+celltype_a3ss_file <- file.path(ctrl_rmats_dir,
+                                "brain_cell_type-cohort-filtered-rmats_A3SS.parquet")
+celltype_a5ss_file <- file.path(ctrl_rmats_dir,
+                                "brain_cell_type-cohort-filtered-rmats_A5SS.parquet")
 celltype_read_file <- file.path(data_dir,
                                 "brain_cell_type_input_read_counts.tsv")
 
@@ -83,6 +91,7 @@ recur_tej_file <- file.path(results_dir,
 
 # Wrangle data
 recur_tej_df <- read_tsv(recur_tej_file)
+tej_genes <- unique(recur_tej_df$gene_symbol)
 
 # Load read counts
 gtex_read_cts <- read_tsv(gtex_read_file) %>%
@@ -149,6 +158,7 @@ for (cohort in names(cohort_list)){
   # define cohort histologies
   hist <- ctrl_hist %>%
     dplyr::filter(cohort == hist_cohort_names[[.env$cohort]])
+  cohort_ids <- unique(hist$sample_id)
   
   # create empty list to store junction counts
   jc_list <- list()
@@ -157,10 +167,12 @@ for (cohort in names(cohort_list)){
   for (event in names(file_list)){
     
     print(glue::glue("loading {cohort} {event} rmats..."))
-    rmats <- qs2::qs_read(file_list[[event]]) %>%
-      dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$")) %>%
-      dplyr::filter(geneSymbol %in% recur_tej_df$gene_symbol,
-                    sample_id %in% hist$sample_id)
+    # filter for recurrent TEJ genes and cohort samples while reading
+    rmats <- open_dataset(file_list[[event]]) %>%
+      dplyr::filter(geneSymbol %in% tej_genes,
+                    sample_id %in% cohort_ids) %>%
+      dplyr::collect() %>%
+      as.data.table()
     
     n <- nrow(rmats)
     chunk_size = 1e7
@@ -209,9 +221,10 @@ ctrl_tej_cpm_mat <- generate_norm_junction_mat(merged_ctrl_tej_df,
                                            "sample_id")
 
 # write to output
-saveRDS(ctrl_tej_cpm_mat,
-        file.path(results_dir,
-                  "tumor-enriched-oncofetal-splice-junction-cpm-ctrls.rds"))
+arrow::write_parquet(ctrl_tej_cpm_mat,
+                     file.path(results_dir,
+                               "tumor-enriched-oncofetal-splice-junction-cpm-ctrls.parquet"),
+                     compression = "zstd")
 
 
 # print session info
