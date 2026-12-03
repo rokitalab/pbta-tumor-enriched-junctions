@@ -88,6 +88,13 @@ for (event in names(file_list)){
 print("Merging splice events...")
 merged_enr_jc_event_df <- rbindlist(event_list[c("SE", "RI", "A3SS", "A5SS")])
 
+# sort rows so the output is reproducible across runs. Leading on junction (and
+# splice_id, which embeds the same coordinates) keeps identical strings in long
+# runs, which compresses far better than sample-major order; the remaining
+# columns are appended so the ordering is total and therefore deterministic.
+setorderv(merged_enr_jc_event_df,
+          unique(c("junction", "splice_id", names(merged_enr_jc_event_df))))
+
 # write to output
 arrow::write_parquet(merged_enr_jc_event_df,
              file.path(results_dir,

@@ -144,14 +144,18 @@ resolved_1_n_collapsed <- enr_jc_dpsi_df[id %chin% ids_1_n_collapsed &
                                            !is.nan(mean_dpsi) &
                                            type_resolved != "No diff splice event",
                                          ..resolved_cols]
-resolved_1_n_collapsed <- unique(resolved_1_n_collapsed[order(-abs(mean_dpsi), na.last = TRUE)],
+# splice_id breaks ties deterministically; without it, rows with equal
+# |dPSI| are kept in input order, which is not reproducible across runs
+resolved_1_n_collapsed <- unique(resolved_1_n_collapsed[order(-abs(mean_dpsi), splice_id,
+                                                              na.last = TRUE)],
                                  by = "id")
 
 # Next, take splice event with greatest mean_dPSI and assign as resolved splice event
 resolved_top_dpsi <- enr_jc_dpsi_df[!type_resolved %chin% no_event_types &
                                       !id %chin% c(ids_1_n, ids_1_n_collapsed),
                                     ..resolved_cols]
-resolved_top_dpsi <- unique(resolved_top_dpsi[order(-abs(mean_dpsi), na.last = TRUE)],
+resolved_top_dpsi <- unique(resolved_top_dpsi[order(-abs(mean_dpsi), splice_id,
+                                                    na.last = TRUE)],
                             by = "id")
 
 # Next, take all splice events with no records in any control cohort
@@ -179,7 +183,8 @@ resolved_na_dpsi[, deviation := fcase(
                          "exon inclusion", "intron retention"), psi,
   type_resolved %chin% c("A3SS-", "A5SS-", "exon skipping"), 1 - psi
 )]
-resolved_na_dpsi <- unique(resolved_na_dpsi[order(-deviation, na.last = TRUE)],
+resolved_na_dpsi <- unique(resolved_na_dpsi[order(-deviation, splice_id,
+                                                  na.last = TRUE)],
                            by = "id")
 
 # merge sample junction consensus diff splice events
@@ -218,6 +223,13 @@ merged_resolved_df <- criteria_by_id[merged_resolved_df, on = "id",
 setcolorder(merged_resolved_df, c(setdiff(names(merged_resolved_df), "criteria"),
                                   "criteria"))
 
+# sort rows so the output is reproducible across runs. Leading on junction (and
+# splice_id, which embeds the same coordinates) keeps identical strings in long
+# runs, which compresses far better than sample-major order; the remaining
+# columns are appended so the ordering is total and therefore deterministic.
+setorderv(merged_resolved_df,
+          unique(c("junction", "splice_id", names(merged_resolved_df))))
+
 merged_resolved_df <- as_tibble(merged_resolved_df)
 
 # write tsv
@@ -250,6 +262,15 @@ enr_jcs_annotated_filtered_df <- enr_jcs_annotated_df %>%
             relationship = "many-to-many") %>%
   # rename sample_id col to BS_ID for downstream analyses
   dplyr::rename(Kids_First_Biospecimen_ID = sample_id)
+
+# sort rows so the output is reproducible across runs. Leading on junction (and
+# splice_id, which embeds the same coordinates) keeps identical strings in long
+# runs, which compresses far better than sample-major order; the remaining
+# columns are appended so the ordering is total and therefore deterministic.
+enr_jcs_annotated_filtered_df <- as.data.table(enr_jcs_annotated_filtered_df)
+setorderv(enr_jcs_annotated_filtered_df,
+          unique(c("junction", "splice_id_sample",
+                   names(enr_jcs_annotated_filtered_df))))
 
 # write to output
 arrow::write_parquet(enr_jcs_annotated_filtered_df,
