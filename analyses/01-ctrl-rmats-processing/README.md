@@ -13,7 +13,7 @@ bash run_module.sh
 
 ## Folder content
 * `run_module.sh` shell script to run analysis
-* `01-create-gtex-matrices.R` generate splice event matrices from GTEx <40 samples: brain junction CPM/SD and PSI matrices by brain region (`gtex_subgroup`; `gtex-brain-*` outputs), and separate non-brain junction CPM/SD and PSI matrices by tissue (`gtex_group`; `gtex-nonbrain-*` outputs)
+* `01-create-gtex-matrices.R` generate splice event matrices from GTEx <40 samples: brain junction CPM/SD and PSI matrices by brain region (`gtex_subgroup`; `gtex-brain-*` outputs), and separate non-brain junction CPM/SD and PSI matrices by tissue (`gtex_group`, with "Cells" split into cultured fibroblasts and EBV-transformed lymphocytes by `gtex_subgroup`; `gtex-nonbrain-*` outputs)
 * `02-create-evodevo-matrices.R` generates splice-event matrices from Evo-Devo forebrain and hindbrain samples, excluding middle-adult and elderly participants. Postnatal matrices use mean PSI/CPM values and come in two groupings, each with both a junction CPM and a PSI matrix: by brain region alone (`evodevo-merged-postnatal-norm-junction-*`, `evodevo-merged-postnatal-collapsed-psi-mat`) and by region and recorded stage (`evodevo-merged-postnatal-stage-*`); prenatal matrices are grouped by region and gestational-age bins (4–5, 6–7, 8–12, 13–16, and 17–19 post-conception weeks) and use median PSI/CPM values. The script also writes the derived prenatal-bin metadata.
 * `03-create-pedbrain-matrices.R` generated splice event matrices from normal pediatric brain samples
 * `04-create-brain-celltype-matrices.R` generated splice event matrices from normal pediatric brain cell types

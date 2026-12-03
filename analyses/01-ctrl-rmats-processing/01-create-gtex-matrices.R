@@ -10,7 +10,9 @@
 # - loads GTEx rMATS files and filters for GTEx samples in the control cohort histologies
 #   and GTEx non-brain sample metadata (participants <40 years old, excluding samples removed in v10):
 #     - brain samples (control-cohort-histologies.tsv), summarized by brain region (`gtex_subgroup`)
-#     - non-brain samples (gtex-non-brain-sample-metadata.tsv), summarized by tissue (`gtex_group`)
+#     - non-brain samples (gtex-non-brain-sample-metadata.tsv), summarized by tissue (`gtex_group`),
+#       with "Cells" split into its subgroups (`gtex_subgroup`: cultured fibroblasts,
+#       EBV-transformed lymphocytes)
 # - calculates separate brain and non-brain mean PSI matrices
 # - pulls splice event junction coordinates (in row chunks) and normalizes against rMATS input reads
 # - merges junctions across SE/RI/A3SS/A5SS, keeping the maximum count per sample
@@ -88,10 +90,13 @@ gtex_brain_under40_hist <- gtex_hist %>%
   dplyr::filter(Kids_First_Biospecimen_ID %in% gtex_brain_ids) %>%
   dplyr::select(Kids_First_Biospecimen_ID, gtex_subgroup)
 
-# non-brain samples are summarized by tissue group
+# non-brain samples are summarized by tissue group; "Cells" is split into its
+# subgroups (cultured fibroblasts, EBV-transformed lymphocytes)
 gtex_nonbrain_under40_hist <- gtex_hist %>%
   dplyr::filter(Kids_First_Biospecimen_ID %in% gtex_nonbrain_ids) %>%
-  dplyr::select(Kids_First_Biospecimen_ID, gtex_group)
+  dplyr::mutate(nonbrain_group = if_else(gtex_group == "Cells",
+                                         gtex_subgroup, gtex_group)) %>%
+  dplyr::select(Kids_First_Biospecimen_ID, nonbrain_group)
 
 # Sample sets for PSI and junction matrices: histology, grouping column, and output file prefix
 sample_sets <- list(
@@ -99,7 +104,7 @@ sample_sets <- list(
                  group_col = "gtex_subgroup",
                  prefix = "gtex-brain"),
   "nonbrain" = list(hist = as.data.table(gtex_nonbrain_under40_hist),
-                    group_col = "gtex_group",
+                    group_col = "nonbrain_group",
                     prefix = "gtex-nonbrain")
 )
 
