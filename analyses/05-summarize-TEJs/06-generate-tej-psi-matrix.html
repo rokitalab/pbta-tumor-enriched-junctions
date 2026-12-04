@@ -1814,7 +1814,9 @@ se_splice_event_df &lt;- read_cohort_rmats(&quot;SE&quot;,
 
 # glue-built splice IDs are converted to plain character for parquet
 merged_splice_event_mat &lt;- merged_splice_event_mat %&gt;%
-  dplyr::mutate(splice_id = as.character(splice_id))
+  dplyr::mutate(splice_id = as.character(splice_id)) %&gt;%
+  dplyr::arrange(splice_id) %&gt;%
+  dplyr::select(splice_id, sort(setdiff(names(.), &quot;splice_id&quot;)))
 
 arrow::write_parquet(merged_splice_event_mat,
                      file.path(results_dir,
