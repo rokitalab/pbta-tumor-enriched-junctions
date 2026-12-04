@@ -159,7 +159,9 @@ write_tsv(tej_splice_event_key,
 
 # glue-built splice IDs are converted to plain character for parquet
 merged_splice_event_mat <- merged_splice_event_mat %>%
-  dplyr::mutate(splice_id = as.character(splice_id))
+  dplyr::mutate(splice_id = as.character(splice_id)) %>%
+  dplyr::arrange(splice_id) %>%
+  dplyr::select(splice_id, sort(setdiff(names(.), "splice_id")))
 
 arrow::write_parquet(merged_splice_event_mat,
                      file.path(results_dir,
