@@ -84,8 +84,14 @@ load_rmats <- function(file, event_type, sample_ids, keep_used_cols_only = TRUE,
     arrow::write_parquet(df, cache_file, compression = "zstd")
   }
 
+  # `1L` (not `1`) keeps the column integer: adding a double literal would
+  # promote it, and converting a double to character can produce scientific
+  # notation for round values (e.g. 185000000 -> "1.85e+08"), corrupting any
+  # junction or splice ID pasted from it. as.integer() also guards against a
+  # source column that was read as double. Coordinates are far below the
+  # integer limit (2.1e9 vs. a ~249 Mb maximum chromosome).
   for (col in rmats_start_coord_cols[[event_type]]) {
-    set(df, j = col, value = df[[col]] + 1)
+    set(df, j = col, value = as.integer(df[[col]]) + 1L)
   }
 
   return(df)
@@ -556,6 +562,11 @@ create_psi_df <- function(df, event_type){
   first_row <- !duplicated(event_idx)
   events <- df[first_row, key_cols, with = FALSE]
   events_pos <- event_idx[first_row]
+
+  # cast coordinates to integer before pasting, so splice IDs can never pick up
+  # scientific notation (see the note in load_rmats)
+  coord_cols <- setdiff(key_cols, c("chr", "strand"))
+  events[, (coord_cols) := lapply(.SD, as.integer), .SDcols = coord_cols]
   
   if (event_type == "SE"){
     

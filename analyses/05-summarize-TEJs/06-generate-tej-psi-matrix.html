@@ -1731,7 +1731,7 @@ cohort_hist_file &lt;- file.path(root_dir,
   dplyr::count(junction, splice_id, consensus_jc_event_type) %&gt;%
   dplyr::arrange(desc(n)) %&gt;%
   distinct(junction, .keep_all = TRUE)</code></pre>
-<pre><code>## Rows: 2333874 Columns: 11
+<pre><code>## Rows: 2333877 Columns: 11
 ## ── Column specification ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
 ## chr (8): id, sample_id, junction, splice_id, event_type_sample, type, consen...
