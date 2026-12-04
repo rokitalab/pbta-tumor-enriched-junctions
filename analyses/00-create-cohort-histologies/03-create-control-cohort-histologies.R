@@ -5,7 +5,9 @@
 # Jan 2026
 
 # This script performs the following:
-# - filters GTEx brain RNA-seq samples to donors <40yo, excluding samples removed in GTEx v10
+# - filters GTEx RNA-seq samples to donors <40yo, excluding samples removed in GTEx v10, and
+#   splits them into brain ("GTEx", by brain region; written to control-cohort-histologies.tsv) and
+#   non-brain ("GTEx non-brain", by tissue group; written to gtex-non-brain-sample-metadata.tsv)
 # - filters Evo-devo samples to forebrain/hindbrain samples, excluding middle adult and elderly life stages
 # - filters pediatric normal brain samples, excluding tumor-infiltrated pons and cerebellum samples
 # - loads brain cell type (GSE73721) samples
@@ -56,22 +58,36 @@ pts_under40 <- gtex_meta_df %>%
 gtex_v10_rm_samples <- read_tsv(gtex_v10_rm_file) %>%
   pull(SAMPID)
 
-# Load OPC hist and filter for GTEx RNA-seq
-gtex_brain_under40_hist <- read_tsv(hist_file) %>%
+# Load OPC hist and filter for GTEx RNA-seq from donors <40yo
+gtex_under40_hist <- read_tsv(hist_file) %>%
   dplyr::filter(cohort == "GTEx",
-                experimental_strategy == "RNA-Seq",
-                grepl("Brain", gtex_subgroup)) %>%
+                experimental_strategy == "RNA-Seq") %>%
   dplyr::mutate(id = unlist(lapply(strsplit(Kids_First_Biospecimen_ID, "-"), function(x) x[2]))) %>%
   dplyr::mutate(id = glue::glue("GTEX-{id}")) %>%
   # filter for pts under 40yo, filter out samples removed in v10
   dplyr::filter(id %in% pts_under40,
-                !Kids_First_Biospecimen_ID %in% gtex_v10_rm_samples) %>%
+                !Kids_First_Biospecimen_ID %in% gtex_v10_rm_samples)
+
+# GTEx brain samples; subgroup = brain region (gtex_subgroup)
+gtex_brain_under40_hist <- gtex_under40_hist %>%
+  dplyr::filter(grepl("Brain", gtex_subgroup)) %>%
   # only need BS ID, subgroup columns
   dplyr::select(Kids_First_Biospecimen_ID, gtex_subgroup,
                 RNA_library) %>%
   dplyr::rename(sample_id = Kids_First_Biospecimen_ID,
                 subgroup = gtex_subgroup) %>%
   dplyr::mutate(cohort = "GTEx")
+
+# GTEx non-brain samples; subgroup = tissue (gtex_group). Written to a
+# separate file (gtex-non-brain-sample-metadata.tsv), not the brain control
+# cohort histologies.
+gtex_nonbrain_under40_hist <- gtex_under40_hist %>%
+  dplyr::filter(!grepl("Brain", gtex_subgroup)) %>%
+  dplyr::select(Kids_First_Biospecimen_ID, gtex_group,
+                RNA_library) %>%
+  dplyr::rename(sample_id = Kids_First_Biospecimen_ID,
+                subgroup = gtex_group) %>%
+  dplyr::mutate(cohort = "GTEx non-brain")
 
 # Evo-devo
 evodevo_hist <- read_tsv(evodevo_hist_file) %>%
@@ -106,7 +122,7 @@ celltype_hist <- read_csv(celltype_hist_file) %>%
   dplyr::mutate(cohort = "Pediatric brain cell type") %>%
   dplyr::mutate(RNA_library = "stranded")
 
-# merge histologies
+# merge brain control histologies
 ctrl_hist <- gtex_brain_under40_hist %>%
   bind_rows(evodevo_hist, pedbrain_hist, celltype_hist) %>%
   dplyr::select(sample_id, cohort, everything())
@@ -114,6 +130,12 @@ ctrl_hist <- gtex_brain_under40_hist %>%
 # write to output
 write_tsv(ctrl_hist,
           file.path(results_dir, "control-cohort-histologies.tsv"))
+
+# write GTEx non-brain sample metadata to a separate file, so that
+# control-cohort-histologies.tsv remains exclusive to brain samples
+write_tsv(gtex_nonbrain_under40_hist %>%
+            dplyr::select(sample_id, cohort, everything()),
+          file.path(results_dir, "gtex-non-brain-sample-metadata.tsv"))
 
 # print session info
 sessionInfo()

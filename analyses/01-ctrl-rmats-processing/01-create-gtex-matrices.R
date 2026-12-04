@@ -1,19 +1,32 @@
-## GTEx splice event junction & target count matrix generation 
+## GTEx splice event junction & target count matrix generation
 ##
 ## Ryan Corbett
 ##
 ## Jan 2026
 
 # This script performs the following:
+# - saves cohort-filtered rMATS tables (suffix-free sample IDs, 0-based starts)
+#   as parquet in results/ctrl-cohort-filtered-rmats/ for 05-summarize-TEJs
 # - loads GTEx rMATS files and filters for GTEx samples in the control cohort histologies
-#   (brain regions, participants <40 years old, excluding samples removed in v10)
-# - pulls splice event junction and target coordinates and normalizes against rMATS input reads
-# - calculates mean junction/target normalized counts per GTEx subgroup
+#   and GTEx non-brain sample metadata (participants <40 years old, excluding samples removed in v10):
+#     - brain samples (control-cohort-histologies.tsv), summarized by brain region (`gtex_subgroup`)
+#     - non-brain samples (gtex-non-brain-sample-metadata.tsv), summarized by tissue (`gtex_group`),
+#       with "Cells" split into its subgroups (`gtex_subgroup`: cultured fibroblasts,
+#       EBV-transformed lymphocytes)
+# - calculates separate brain and non-brain mean PSI matrices
+# - pulls splice event junction coordinates (in row chunks) and normalizes against rMATS input reads
+# - merges junctions across SE/RI/A3SS/A5SS, keeping the maximum count per sample
+#   when a junction is reported by more than one splice event (matches PBTA processing)
+# - calculates separate brain and non-brain mean and SD junction CPM matrices
+# - output files are prefixed "gtex-brain-" or "gtex-nonbrain-"
 
 library(tidyverse)
 library(qs2)
 library(stringr)
 library(data.table)
+
+# use all available cores for data.table operations (default is 50%)
+setDTthreads(0)
 
 ### Set directory paths
 root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
@@ -22,17 +35,24 @@ analysis_dir <- file.path(root_dir, "analyses", "01-ctrl-rmats-processing")
 input_dir <- file.path(analysis_dir, "input")
 results_dir <- file.path(analysis_dir, "results")
 
+# cohort-filtered rMATS tables (parquet) for downstream modules
+ctrl_rmats_dir <- file.path(results_dir, "ctrl-cohort-filtered-rmats")
+dir.create(ctrl_rmats_dir, recursive = TRUE, showWarnings = FALSE)
+
 source(file.path(analysis_dir, "util", "rmats-processing-functions.R"))
 
+# Number of rMATS rows processed at a time during junction extraction, and
+# number of junctions summarized at a time when building CPM matrices
+rmats_chunk_size <- 1e7
+junction_chunk_size <- 1e5
+
 # Set file paths
-gtex_se_file <- file.path(data_dir,
-                          "gtex-rmats_merged_raw_SE.qs2")
-gtex_ri_file <- file.path(data_dir,
-                          "gtex-rmats_merged_raw_RI.qs2")
-gtex_a3ss_file <- file.path(data_dir,
-                            "gtex-rmats_merged_raw_A3SS.qs2")
-gtex_a5ss_file <- file.path(data_dir,
-                            "gtex-rmats_merged_raw_A5SS.qs2")
+gtex_rmats_files <- list(
+  "SE" = file.path(data_dir, "gtex-rmats_merged_raw_SE.qs2"),
+  "RI" = file.path(data_dir, "gtex-rmats_merged_raw_RI.qs2"),
+  "A3SS" = file.path(data_dir, "gtex-rmats_merged_raw_A3SS.qs2"),
+  "A5SS" = file.path(data_dir, "gtex-rmats_merged_raw_A5SS.qs2")
+)
 gtex_read_file <- file.path(data_dir,
                             "gtex_input_read_counts.tsv")
 
@@ -46,189 +66,150 @@ ctrl_hist_file <- file.path(root_dir, "analyses",
                             "results",
                             "control-cohort-histologies.tsv")
 
-# Load control cohort histologies and get GTEx sample IDs
-gtex_ids <- read_tsv(ctrl_hist_file) %>%
+# GTEx non-brain sample metadata; defines the non-brain samples to include
+gtex_nonbrain_meta_file <- file.path(root_dir, "analyses",
+                                     "00-create-cohort-histologies",
+                                     "results",
+                                     "gtex-non-brain-sample-metadata.tsv")
+
+# Load control cohort histologies and get GTEx brain sample IDs
+gtex_brain_ids <- read_tsv(ctrl_hist_file) %>%
   dplyr::filter(cohort == "GTEx") %>%
   pull(sample_id)
 
-# Load OPC hist and filter for GTEx control samples
-gtex_brain_under40_hist <- read_tsv(hist_file) %>%
-  dplyr::filter(Kids_First_Biospecimen_ID %in% gtex_ids) %>%
-  # only need BS ID, subgroup columns
+# Load GTEx non-brain sample metadata and get sample IDs
+gtex_nonbrain_ids <- read_tsv(gtex_nonbrain_meta_file) %>%
+  pull(sample_id)
+
+# Load OPC hist and get grouping columns for GTEx control samples
+gtex_hist <- read_tsv(hist_file) %>%
+  dplyr::filter(Kids_First_Biospecimen_ID %in% c(gtex_brain_ids, gtex_nonbrain_ids))
+
+# brain samples are summarized by brain region
+gtex_brain_under40_hist <- gtex_hist %>%
+  dplyr::filter(Kids_First_Biospecimen_ID %in% gtex_brain_ids) %>%
   dplyr::select(Kids_First_Biospecimen_ID, gtex_subgroup)
 
-# Load rMATS SE results
-se_df <- qs2::qs_read(gtex_se_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id),
-                exonStart_0base = exonStart_0base + 1,
-                upstreamES = upstreamES + 1,
-                downstreamES = downstreamES + 1) %>%
-  dplyr::filter(sample_id %in% gtex_brain_under40_hist$Kids_First_Biospecimen_ID)
+# non-brain samples are summarized by tissue group; "Cells" is split into its
+# subgroups (cultured fibroblasts, EBV-transformed lymphocytes)
+gtex_nonbrain_under40_hist <- gtex_hist %>%
+  dplyr::filter(Kids_First_Biospecimen_ID %in% gtex_nonbrain_ids) %>%
+  dplyr::mutate(nonbrain_group = if_else(gtex_group == "Cells",
+                                         gtex_subgroup, gtex_group)) %>%
+  dplyr::select(Kids_First_Biospecimen_ID, nonbrain_group)
 
-# create average psi matrix (splice event ids x subgroups)
-se_psi_mat <- create_psi_matrix(se_df,
-                                event_type = "SE",
-                                hist = gtex_brain_under40_hist,
-                                group_col = "gtex_subgroup",
-                                id_col = "Kids_First_Biospecimen_ID")
+# Sample sets for PSI and junction matrices: histology, grouping column, and output file prefix
+sample_sets <- list(
+  "brain" = list(hist = as.data.table(gtex_brain_under40_hist),
+                 group_col = "gtex_subgroup",
+                 prefix = "gtex-brain"),
+  "nonbrain" = list(hist = as.data.table(gtex_nonbrain_under40_hist),
+                    group_col = "nonbrain_group",
+                    prefix = "gtex-nonbrain")
+)
 
-# Define SE junction and target IDs, and select relevant columns 
-se_df <- define_junctions_targets(se_df,
-                                  event_type = "SE")
+all_gtex_ids <- c(gtex_brain_ids, gtex_nonbrain_ids)
 
-# Extract all junctions and pivot longer
-se_junction_df <- create_junction_df(se_df, 
-                                     event_type = "SE")
+# create empty lists to store PSI matrices (by sample set) and per-sample junction tables (by event)
+psi_list <- lapply(sample_sets, function(x) list())
+junction_list <- list()
 
-# Load retained intron (RI) rMATS results, update sample ID, and filter for brain under40
-ri_df <- qs2::qs_read(gtex_ri_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id),
-                upstreamES = upstreamES + 1,
-                downstreamES = downstreamES + 1) %>%
-  dplyr::filter(sample_id %in% gtex_brain_under40_hist$Kids_First_Biospecimen_ID)
+for (event in names(gtex_rmats_files)) {
 
-# create average psi matrix (splice event ids x subgroups)
-ri_psi_mat <- create_psi_matrix(ri_df,
-                                event_type = "RI",
-                                hist = gtex_brain_under40_hist,
-                                group_col = "gtex_subgroup",
-                                id_col = "Kids_First_Biospecimen_ID")
+  print(glue::glue("Loading {event} rMATS..."))
 
-# define columns specifying junction coordinates and retain only relevant columns
-ri_df <- define_junctions_targets(ri_df,
-                                  event_type = "RI")
+  # Load rMATS results, update sample ID, filter for brain and non-brain
+  # control samples, and convert start coordinates to one-based
+  rmats_df <- load_rmats(gtex_rmats_files[[event]],
+                         event_type = event,
+                         sample_ids = all_gtex_ids,
+                         cache_file = file.path(ctrl_rmats_dir,
+                                                glue::glue("gtex-cohort-filtered-rmats_{event}.parquet")))
 
-# Build the long-form junction table, merging data from:
-# upstream-intron 
-# intron-downstream
-# upstream-downstream junctions
-ri_junction_df <- create_junction_df(ri_df,
-                                     event_type = "RI")
+  # Build long-form PSI table once, then create average psi matrices
+  # (splice event ids x groups) for each sample set
+  psi_df <- create_psi_df(rmats_df, event_type = event)
 
-# A3SS events, modify sample ID and filter out cell samples 
-a3ss_df <- qs2::qs_read(gtex_a3ss_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id), 
-                flankingES = flankingES + 1,
-                longExonStart_0base = longExonStart_0base + 1,
-                shortES = shortES + 1) %>%
-  dplyr::filter(sample_id %in% gtex_brain_under40_hist$Kids_First_Biospecimen_ID)
+  for (set in names(sample_sets)) {
+    psi_list[[set]][[event]] <- summarize_psi(psi_df,
+                                              hist = sample_sets[[set]]$hist,
+                                              id_col = "Kids_First_Biospecimen_ID",
+                                              group_col = sample_sets[[set]]$group_col) %>%
+      dplyr::mutate(splicing_case = event)
+  }
 
-# create average psi matrix (splice event ids x subgroups)
-a3ss_psi_mat <- create_psi_matrix(a3ss_df,
-                                event_type = "A3SS",
-                                hist = gtex_brain_under40_hist,
-                                group_col = "gtex_subgroup",
-                                id_col = "Kids_First_Biospecimen_ID")
+  rm(psi_df)
 
-# define junction coordinates and filter for relevant columns
-a3ss_df <- define_junctions_targets(a3ss_df,
-                                    event_type = "A3SS")
+  # Define junction IDs and build the long-form junction table (one row per
+  # sample x junction), processing the rMATS rows in chunks
+  event_junction_df <- extract_junctions_in_chunks(rmats_df,
+                                                   event_type = event,
+                                                   chunk_size = rmats_chunk_size)
 
-# pivot longer for single row per unique sample & junction 
-a3ss_junction_df <- create_junction_df(a3ss_df,
-                                       event_type = "A3SS")
+  rm(rmats_df)
+  gc()
 
-# A5SS events
-a5ss_df <- qs2::qs_read(gtex_a5ss_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id), 
-                flankingES = flankingES + 1,
-                longExonStart_0base = longExonStart_0base + 1,
-                shortES = shortES + 1) %>%
-  dplyr::filter(sample_id %in% gtex_brain_under40_hist$Kids_First_Biospecimen_ID)
+  # gene symbol is not used in junction summaries; drop to reduce memory
+  event_junction_df[, geneSymbol := NULL]
 
-# create average psi matrix (splice event ids x subgroups)
-a5ss_psi_mat <- create_psi_matrix(a5ss_df,
-                                  event_type = "A5SS",
-                                  hist = gtex_brain_under40_hist,
-                                  group_col = "gtex_subgroup",
-                                  id_col = "Kids_First_Biospecimen_ID")
+  # keep one junction table for all samples; sample sets are separated when
+  # summarizing, so per-sample CPM is calculated once for all samples
+  junction_list[[event]] <- event_junction_df
+  rm(event_junction_df)
+  gc()
 
-# define junction coordinates and filter for relevant columns 
-a5ss_df <- define_junctions_targets(a5ss_df,
-                                    event_type = "A5SS")
+}
 
-# pivot longer for single row per unique sample & junction 
-a5ss_junction_df <- create_junction_df(a5ss_df,
-                                       event_type = "A5SS")
-
-junction_list <- list("se" = se_junction_df,
-                      "ri" = ri_junction_df,
-                      "a3ss" = a3ss_junction_df,
-                      "a5ss" = a5ss_junction_df)
-
-# convert read cts and hist to data tables
-gtex_hist_dt <- as.data.table(gtex_brain_under40_hist)
-
+# Load rMATS input read counts
 gtex_read_cts <- read_tsv(gtex_read_file) %>%
   dplyr::mutate(sample_id = sub("_.*", "", sample_id))
 
-# create empty list to scores junction cpm matrices
-junction_mat_list <- list()
-junction_sd_list <- list()
+# Merge junctions across event types. Junctions reported by more than one
+# splice event are collapsed to the maximum count per sample
+merged_junction_df <- rbindlist(junction_list, use.names = TRUE)
+rm(junction_list)
+gc()
 
-# loop through junction dfs to generate matrices
-for (event in names(junction_list)){
-  
-  # define current junction df
-  junction_df <- junction_list[[event]]
-  
-  # run `generate_norm_junction_mat` to obtain desired normalized mean cpm matrix
-  junction_mat_list[[event]] <- generate_norm_junction_mat(junction_df, 
-                                                         gtex_read_cts,
-                                                         gtex_hist_dt,
-                                                         group_col = "gtex_subgroup",
-                                                         id_col = "Kids_First_Biospecimen_ID")
+# Calculate per-sample CPM once (in junction chunks) and generate mean and SD
+# junction CPM matrices separately for each sample set
+print("Generating brain and non-brain mean and SD junction CPM matrices...")
+junction_mats <- summarize_junction_sets_in_chunks(merged_junction_df,
+                                                   read_cts = gtex_read_cts,
+                                                   sample_sets = sample_sets,
+                                                   id_col = "Kids_First_Biospecimen_ID",
+                                                   junction_chunk_size = junction_chunk_size)
+rm(merged_junction_df)
+gc()
 
-  # run `generate_junction_sd_mat` to obtain desired normalized sd cpm matrix
-  junction_sd_list[[event]] <- generate_junction_sd_mat(junction_df, 
-                                                        gtex_read_cts,
-                                                        gtex_hist_dt,
-                                                        group_col = "gtex_subgroup",
-                                                        id_col = "Kids_First_Biospecimen_ID")
-  
+for (set in names(sample_sets)) {
+
+  arrow::write_parquet(junction_mats[[set]]$ct,
+                       file.path(results_dir,
+                                 glue::glue("{sample_sets[[set]]$prefix}-merged-norm-junction-ct-mat.parquet")),
+                       compression = "zstd")
+
+  arrow::write_parquet(junction_mats[[set]]$sd,
+                       file.path(results_dir,
+                                 glue::glue("{sample_sets[[set]]$prefix}-merged-norm-junction-sd-mat.parquet")),
+                       compression = "zstd")
+
 }
 
-# Merge junction matrices and filter for unique junction IDs
-merged_norm_junction_mat <- junction_mat_list[["se"]] %>%
-  bind_rows(junction_mat_list[["ri"]],
-            junction_mat_list[["a3ss"]],
-            junction_mat_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
-  
-# Save merged junction output
-arrow::write_parquet(merged_norm_junction_mat,
-             file.path(results_dir,
-                       "gtex-merged-norm-junction-ct-mat.parquet"),
-             compression = "zstd")
+rm(junction_mats)
+gc()
 
-# Merge junction sd matrices and filter for unique junction IDs
-merged_junction_sd_mat <- junction_sd_list[["se"]] %>%
-  bind_rows(junction_sd_list[["ri"]],
-            junction_sd_list[["a3ss"]],
-            junction_sd_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
+# Merge and save PSI matrices for each sample set
+for (set in names(sample_sets)) {
 
-# Save merged junction output
-arrow::write_parquet(merged_junction_sd_mat,
-             file.path(results_dir,
-                       "gtex-merged-norm-junction-sd-mat.parquet"),
-             compression = "zstd")
+  merged_psi_mat <- rbindlist(psi_list[[set]], use.names = TRUE, fill = TRUE) %>%
+    dplyr::select(splice_id, splicing_case, everything())
 
-# Merge PSI matrices 
-merged_psi_mat <- se_psi_mat %>%
-  dplyr::mutate(splicing_case = "SE") %>%
-  bind_rows(ri_psi_mat %>%
-              dplyr::mutate(splicing_case = "RI"),
-            a3ss_psi_mat %>%
-              dplyr::mutate(splicing_case = "A3SS"),
-            a5ss_psi_mat %>%
-              dplyr::mutate(splicing_case = "A5SS")) %>%
-  dplyr::select(splice_id, splicing_case, everything())
+  arrow::write_parquet(merged_psi_mat,
+                       file.path(results_dir,
+                                 glue::glue("{sample_sets[[set]]$prefix}-merged-psi-mat.parquet")),
+                       compression = "zstd")
 
-arrow::write_parquet(merged_psi_mat,
-             file.path(results_dir,
-                       "gtex-merged-psi-mat.parquet"),
-             compression = "zstd")
+}
 
 # Print session info
 sessionInfo()

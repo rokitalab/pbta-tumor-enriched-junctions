@@ -41,7 +41,7 @@ bash run_module.sh
 
 ## Folder content
 * `run_module.sh` shell script to run analysis
-* `01-get-junction-splice-events.R` extract PBTA splice events associated with TEJs from rMATS files. 
+* `01-get-junction-splice-events.R` extract PBTA splice events associated with TEJs from the cohort-filtered rMATS parquet files written by `02-pbta-junction-processing/01-get-junction-counts.R`. 
 * `02-get-junction-diff-splicing.R` calculate TESJ-associated splice event dPSIs, and filter for TEJs associated with differential splicing
 
 ## Directory structure

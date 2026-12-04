@@ -5,10 +5,14 @@
 ## Jan 2026
 
 # This script performs the following:
+# - saves cohort-filtered rMATS tables (suffix-free sample IDs, 0-based starts)
+#   as parquet in results/ctrl-cohort-filtered-rmats/ for 05-summarize-TEJs
 # - loads pediatric brain rMATS files and filters for pediatric brain samples in the control cohort histologies
 #   (excluding tumor-infiltrated samples)
 # - pulls splice event junction and target coordinates and normalizes against rMATS input reads
-# - calculates mean junction/target normalized counts per brain region
+# - merges junctions across SE/RI/A3SS/A5SS, keeping the maximum count per sample
+#   when a junction is reported by more than one splice event (matches PBTA processing)
+# - calculates mean and SD junction normalized counts per brain region
 
 library(tidyverse)
 library(qs2)
@@ -22,17 +26,19 @@ analysis_dir <- file.path(root_dir, "analyses", "01-ctrl-rmats-processing")
 input_dir <- file.path(analysis_dir, "input")
 results_dir <- file.path(analysis_dir, "results")
 
+# cohort-filtered rMATS tables (parquet) for downstream modules
+ctrl_rmats_dir <- file.path(results_dir, "ctrl-cohort-filtered-rmats")
+dir.create(ctrl_rmats_dir, recursive = TRUE, showWarnings = FALSE)
+
 source(file.path(analysis_dir, "util", "rmats-processing-functions.R"))
 
 # Set file paths
-se_file <- file.path(data_dir,
-                     "normal_ped_brain-rmats_merged_raw_SE.qs2")
-ri_file <- file.path(data_dir,
-                     "normal_ped_brain-rmats_merged_raw_RI.qs2")
-a3ss_file <- file.path(data_dir,
-                       "normal_ped_brain-rmats_merged_raw_A3SS.qs2")
-a5ss_file <- file.path(data_dir,
-                       "normal_ped_brain-rmats_merged_raw_A5SS.qs2")
+rmats_files <- list(
+  "SE" = file.path(data_dir, "normal_ped_brain-rmats_merged_raw_SE.qs2"),
+  "RI" = file.path(data_dir, "normal_ped_brain-rmats_merged_raw_RI.qs2"),
+  "A3SS" = file.path(data_dir, "normal_ped_brain-rmats_merged_raw_A3SS.qs2"),
+  "A5SS" = file.path(data_dir, "normal_ped_brain-rmats_merged_raw_A5SS.qs2")
+)
 read_file <- file.path(data_dir,
                        "normal_ped_brain_input_read_counts.tsv")
 
@@ -56,172 +62,68 @@ hist <- read_tsv(hist_file) %>%
   # only need sample ID, primary_site columns
   dplyr::select(sample_id, primary_site)
 
-# Load rMATS SE results
-se_df <- qs2::qs_read(se_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id),
-                exonStart_0base = exonStart_0base + 1,
-                upstreamES = upstreamES + 1,
-                downstreamES = downstreamES + 1) %>%
-  dplyr::filter(sample_id %in% hist$sample_id)
+# create empty lists to store PSI matrices and per-sample junction tables
+psi_list <- list()
+junction_list <- list()
 
-# create average psi matrix (splice event ids x subgroups)
-se_psi_mat <- create_psi_matrix(se_df,
-                                event_type = "SE",
-                                hist = hist,
-                                group_col = "primary_site",
-                                id_col = "sample_id")
+for (event in names(rmats_files)) {
+  
+  print(glue::glue("Loading {event} rMATS..."))
+  
+  # Load rMATS results, update sample ID, filter for control samples, and
+  # convert start coordinates to one-based
+  rmats_df <- load_rmats(rmats_files[[event]],
+                         event_type = event,
+                         sample_ids = hist$sample_id,
+                         cache_file = file.path(ctrl_rmats_dir,
+                                                glue::glue("normal_ped_brain-cohort-filtered-rmats_{event}.parquet")))
+  
+  # create average psi matrix (splice event ids x subgroups)
+  psi_list[[event]] <- summarize_psi(create_psi_df(rmats_df, event_type = event),
+                                     hist = hist,
+                                     id_col = "sample_id",
+                                     group_col = "primary_site") %>%
+    dplyr::mutate(splicing_case = event)
+  
+  # Define junction IDs and build the long-form junction table (one row per
+  # sample x junction)
+  junction_list[[event]] <- create_junction_df(define_junctions_targets(rmats_df,
+                                                                        event_type = event),
+                                               event_type = event)
+  
+  rm(rmats_df)
+  gc()
+  
+}
 
-# Define SE junction and target IDs, and select relevant columns 
-se_df <- define_junctions_targets(se_df,
-                                  event_type = "SE")
-
-# Extract all junctions and pivot longer
-se_junction_df <- create_junction_df(se_df, 
-                                     event_type = "SE")
-
-# Load retained intron (RI) rMATS results, update sample ID
-ri_df <- qs2::qs_read(ri_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id),
-                upstreamES = upstreamES + 1,
-                downstreamES = downstreamES + 1) %>%
-  dplyr::filter(sample_id %in% hist$sample_id)
-
-# create average psi matrix (splice event ids x subgroups)
-ri_psi_mat <- create_psi_matrix(ri_df,
-                                event_type = "RI",
-                                hist = hist,
-                                group_col = "primary_site",
-                                id_col = "sample_id")
-
-# define columns specifying junction coordinates and retain only relevant columns
-ri_df <- define_junctions_targets(ri_df,
-                                  event_type = "RI")
-
-# Build the long-form junction table, merging data from:
-# upstream-intron 
-# intron-downstream
-# upstream-downstream junctions
-ri_junction_df <- create_junction_df(ri_df,
-                                     event_type = "RI")
-
-# A3SS events, modify sample ID and filter out cell samples 
-a3ss_df <- qs2::qs_read(a3ss_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id), 
-                flankingES = flankingES + 1,
-                longExonStart_0base = longExonStart_0base + 1,
-                shortES = shortES + 1) %>%
-  dplyr::filter(sample_id %in% hist$sample_id)
-
-# create average psi matrix (splice event ids x subgroups)
-a3ss_psi_mat <- create_psi_matrix(a3ss_df,
-                                event_type = "A3SS",
-                                hist = hist,
-                                group_col = "primary_site",
-                                id_col = "sample_id")
-
-# define junction coordinates and filter for relevant columns
-a3ss_df <- define_junctions_targets(a3ss_df,
-                                    event_type = "A3SS")
-
-# pivot longer for single row per unique sample & junction 
-a3ss_junction_df <- create_junction_df(a3ss_df,
-                                       event_type = "A3SS")
-
-# A5SS events
-a5ss_df <- qs2::qs_read(a5ss_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id), 
-                flankingES = flankingES + 1,
-                longExonStart_0base = longExonStart_0base + 1,
-                shortES = shortES + 1) %>%
-  dplyr::filter(sample_id %in% hist$sample_id)
-
-# create average psi matrix (splice event ids x subgroups)
-a5ss_psi_mat <- create_psi_matrix(a5ss_df,
-                                  event_type = "A5SS",
-                                  hist = hist,
-                                  group_col = "primary_site",
-                                  id_col = "sample_id")
-
-# define junction coordinates and filter for relevant columns 
-a5ss_df <- define_junctions_targets(a5ss_df,
-                                    event_type = "A5SS")
-
-# pivot longer for single row per unique sample & junction 
-a5ss_junction_df <- create_junction_df(a5ss_df,
-                                       event_type = "A5SS")
-
-junction_list <- list("se" = se_junction_df,
-                      "ri" = ri_junction_df,
-                      "a3ss" = a3ss_junction_df,
-                      "a5ss" = a5ss_junction_df)
-
-# convert read cts and hist to data tables
-hist_dt <- as.data.table(hist)
+# Merge junctions across event types. Junctions reported by more than one
+# splice event are collapsed to the maximum count per sample
+merged_junction_df <- rbindlist(junction_list, use.names = TRUE)
+rm(junction_list)
 
 read_cts <- read_tsv(read_file) %>%
   dplyr::mutate(sample_id = sub("_.*", "", sample_id))
 
-# create empty list to scores junction cpm matrices
-junction_mat_list <- list()
-junction_sd_list <- list()
-
-# loop through junction dfs to generate matrices
-for (event in names(junction_list)){
-  
-  # define current junction df
-  junction_df <- junction_list[[event]]
-  
-  # run `generate_norm_junction_mat` to obtain desired normalized mean cpm matrix
-  junction_mat_list[[event]] <- generate_norm_junction_mat(junction_df, 
-                                                           read_cts,
-                                                           hist_dt,
-                                                           group_col = "primary_site",
-                                                           id_col = "sample_id")
-  
-  # run `generate_junction_sd_mat` to obtain desired normalized sd cpm matrix
-  junction_sd_list[[event]] <- generate_junction_sd_mat(junction_df, 
-                                                        read_cts,
-                                                        hist_dt,
-                                                        group_col = "primary_site",
-                                                        id_col = "sample_id")
-  
-}
-
-# Merge junction matrices and filter for unique junction IDs
-merged_norm_junction_mat <- junction_mat_list[["se"]] %>%
-  bind_rows(junction_mat_list[["ri"]],
-            junction_mat_list[["a3ss"]],
-            junction_mat_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
+# generate mean junction CPM and CPM SD matrices
+junction_mats <- generate_junction_mats(merged_junction_df,
+                                        read_cts,
+                                        hist,
+                                        group_col = "primary_site",
+                                        id_col = "sample_id")
 
 # Save merged junction output
-arrow::write_parquet(merged_norm_junction_mat,
+arrow::write_parquet(junction_mats$ct,
              file.path(results_dir,
                        "normal-pedbrain-merged-norm-junction-ct-mat.parquet"),
              compression = "zstd")
 
-# Merge junction sd matrices and filter for unique junction IDs
-merged_junction_sd_mat <- junction_sd_list[["se"]] %>%
-  bind_rows(junction_sd_list[["ri"]],
-            junction_sd_list[["a3ss"]],
-            junction_sd_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
-
-# Save merged junction output
-arrow::write_parquet(merged_junction_sd_mat,
+arrow::write_parquet(junction_mats$sd,
              file.path(results_dir,
                        "normal-pedbrain-merged-norm-junction-sd-mat.parquet"),
              compression = "zstd")
 
 # Merge PSI matrices 
-merged_psi_mat <- se_psi_mat %>%
-  dplyr::mutate(splicing_case = "SE") %>%
-  bind_rows(ri_psi_mat %>%
-              dplyr::mutate(splicing_case = "RI"),
-            a3ss_psi_mat %>%
-              dplyr::mutate(splicing_case = "A3SS"),
-            a5ss_psi_mat %>%
-              dplyr::mutate(splicing_case = "A5SS")) %>%
+merged_psi_mat <- bind_rows(psi_list) %>%
   dplyr::select(splice_id, splicing_case, everything())
 
 arrow::write_parquet(merged_psi_mat,

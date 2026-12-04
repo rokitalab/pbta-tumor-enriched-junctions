@@ -75,7 +75,7 @@ From other modules (`analyses/`):
 * `02-pbta-junction-processing/results/pbta-merged-norm-batch-corrected-junction-cts.parquet` batch-corrected PBTA junction CPMs.
 * `02-pbta-junction-processing/results/junction-annot.tsv.gz` PBTA splice-junction annotations.
 * `01-ctrl-rmats-processing/results/` mean and SD junction CPM matrices (`-ct-mat.parquet` / `-sd-mat.parquet`) for:
-  * GTEx (`gtex-merged-norm-junction-*`);
+  * GTEx (`gtex-brain-merged-norm-junction-*`);
   * postnatal Evo-Devo collapsed to forebrain/hindbrain (`evodevo-merged-postnatal-norm-junction-*`);
   * normal pediatric brain (`normal-pedbrain-merged-norm-junction-*`);
   * postnatal Evo-Devo by region and stage (`evodevo-merged-postnatal-stage-norm-junction-*`); and

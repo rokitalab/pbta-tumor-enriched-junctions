@@ -65,17 +65,15 @@ gtf <- rtracklayer::import(gtf_file)
 
 # rtracklayer keeps only the last value of repeated GTF attributes, so the
 # imported `tag` column usually misses "MANE_Select". Read MANE Select
-# transcript IDs directly from the GTF text instead.
-mane_tx_ids <- readr::read_lines_chunked(
-  gtf_file,
-  readr::ListCallback$new(function(x, pos) {
-    x <- x[grepl('tag "MANE_Select"', x, fixed = TRUE)]
-    stringr::str_match(x, 'transcript_id "([^"]+)"')[, 2]
-  }),
-  chunk_size = 1e5
-) %>%
-  unlist() %>%
-  unique()
+# transcript IDs directly from the GTF text instead. grep does the line
+# filtering so R only ever sees the ~19k matching lines, rather than running
+# a regex over all ~3M lines of the GTF.
+mane_tx_ids <- unique(sub(
+  '.*transcript_id "([^"]+)".*', "\\1",
+  system2("sh", c("-c", shQuote(paste0("zcat ", shQuote(gtf_file),
+                                       " | grep -F 'MANE_Select'"))),
+          stdout = TRUE)
+))
 
 gtf_df <- as.data.frame(gtf) %>%
   dplyr::filter(type == "exon") %>%
@@ -148,7 +146,13 @@ Obtain the skipped (cassette) exon of each ES junction and the retained intron o
 # Select the consensus splice event per junction as in
 # 06-generate-tej-psi-matrix.Rmd: the most frequent splice_id among samples
 # whose event type matches the junction's consensus event type.
-consensus_event_df <- read_tsv(splice_event_file) %>%
+# only four of the event table's columns are needed, and it has >2M rows, so
+# read just those with fread rather than parsing the whole table
+consensus_event_df <- data.table::fread(
+    splice_event_file,
+    select = c("junction", "splice_id", "consensus_jc_event_type",
+               "event_type_sample")
+  ) %>%
   dplyr::filter(junction %in% tej_annot_df$junction,
                 consensus_jc_event_type %in% c("exon skipping", "intron retention"),
                 event_type_sample == consensus_jc_event_type) %>%
@@ -248,43 +252,40 @@ gtf_sub_dt <- gtf_df %>%
                   start %in% tej_annot_df$skipped_exon_start) %>%
   data.table::as.data.table()
 
-# Create the splice-boundary lookup indices once. These are reused for every
-# junction annotation instead of sorting/copying the GTF within each function call.
-data.table::setindexv(gtf_sub_dt, c("seqnames", "gene_name", "end"))
-data.table::setindexv(gtf_sub_dt, c("seqnames", "gene_name", "start"))
+# Add the ranking columns (protein-coding, MANE Select, numeric TSL) and the
+# splice-boundary lookup indices once. These are reused for every junction
+# annotation instead of being recomputed within each function call.
+gtf_sub_dt <- prep_gtf(gtf_sub_dt)
 
 # run annotation
 system.time({
-  tej_annot_df <- tej_annot_df %>%
-    dplyr::mutate(
-      annot = suppressMessages(pmap(
-          pick(chr,
-               up_jc_start,
-               up_jc_end,
-               down_jc_start,
-               down_jc_end,
-               gene_symbol,
-               preference_code,
-               skipped_exon_start,
-               skipped_exon_end),
-          \(...) annotate_junctions(
-            chr = ..1,
-            up_exon_start = ..2,
-            up_exon_end = ..3,
-            down_exon_start = ..4,
-            down_exon_end = ..5,
-            gene_symbol = ..6,
-            preference = ..7,
-            gtf = gtf_sub_dt,
-            skipped_exon_start = ..8,
-            skipped_exon_end = ..9
-          )
-        )
-      )
-    ) %>%
-    # split annotation into junction_name, transcript_id, and
-    # cassette_status columns
-    tidyr::unnest_wider(annot)
+  annot_cols <- c("chr", "up_jc_start", "up_jc_end", "down_jc_start",
+                  "down_jc_end", "gene_symbol", "preference_code",
+                  "skipped_exon_start", "skipped_exon_end")
+  a <- tej_annot_df[, annot_cols]
+
+  annot_list <- vector("list", nrow(a))
+  for (k in seq_len(nrow(a))) {
+    annot_list[[k]] <- annotate_junctions(
+      chr = a$chr[k],
+      up_exon_start = a$up_jc_start[k],
+      up_exon_end = a$up_jc_end[k],
+      down_exon_start = a$down_jc_start[k],
+      down_exon_end = a$down_jc_end[k],
+      gene_symbol = a$gene_symbol[k],
+      preference = a$preference_code[k],
+      gtf = gtf_sub_dt,
+      skipped_exon_start = a$skipped_exon_start[k],
+      skipped_exon_end = a$skipped_exon_end[k]
+    )
+  }
+
+  # annotate_junctions() returns a 3-element list per junction, giving
+  # junction_name, transcript_id and cassette_status columns
+  tej_annot_df <- dplyr::bind_cols(
+    tej_annot_df,
+    data.table::rbindlist(annot_list, fill = TRUE)
+  )
 })
 ```
 

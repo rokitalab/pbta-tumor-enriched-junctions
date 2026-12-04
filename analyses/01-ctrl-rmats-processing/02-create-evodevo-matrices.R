@@ -5,9 +5,13 @@
 ## Jan 2026
 
 # This script performs the following:
+# - saves cohort-filtered rMATS tables (suffix-free sample IDs, 0-based starts)
+#   as parquet in results/ctrl-cohort-filtered-rmats/ for 05-summarize-TEJs
 # - loads Evo-Devo rMATS files and filters for Evo-devo samples in the control cohort histologies
 #   (forebrain/hindbrain, excluding middle adult and elderly life stages)
 # - pulls splice event junction and target coordinates and normalizes against rMATS input reads
+# - merges junctions across SE/RI/A3SS/A5SS, keeping the maximum count per sample
+#   when a junction is reported by more than one splice event (matches PBTA processing)
 # - calculates mean and SD matrices across postnatal samples within brain regions
 #   and separately by brain region and postnatal stage
 # - calculates prenatal brain matrices grouped by region and developmental stage:
@@ -26,17 +30,19 @@ analysis_dir <- file.path(root_dir, "analyses", "01-ctrl-rmats-processing")
 input_dir <- file.path(analysis_dir, "input")
 results_dir <- file.path(analysis_dir, "results")
 
+# cohort-filtered rMATS tables (parquet) for downstream modules
+ctrl_rmats_dir <- file.path(results_dir, "ctrl-cohort-filtered-rmats")
+dir.create(ctrl_rmats_dir, recursive = TRUE, showWarnings = FALSE)
+
 source(file.path(analysis_dir, "util", "rmats-processing-functions.R"))
 
 # Set file paths
-se_file <- file.path(data_dir,
-                     "evodevo-rmats_merged_raw_SE.qs2")
-ri_file <- file.path(data_dir,
-                     "evodevo-rmats_merged_raw_RI.qs2")
-a3ss_file <- file.path(data_dir,
-                       "evodevo-rmats_merged_raw_A3SS.qs2")
-a5ss_file <- file.path(data_dir,
-                       "evodevo-rmats_merged_raw_A5SS.qs2")
+rmats_files <- list(
+  "SE" = file.path(data_dir, "evodevo-rmats_merged_raw_SE.qs2"),
+  "RI" = file.path(data_dir, "evodevo-rmats_merged_raw_RI.qs2"),
+  "A3SS" = file.path(data_dir, "evodevo-rmats_merged_raw_A3SS.qs2"),
+  "A5SS" = file.path(data_dir, "evodevo-rmats_merged_raw_A5SS.qs2")
+)
 read_file <- file.path(data_dir,
                        "evodevo_input_read_counts.tsv")
 
@@ -105,364 +111,136 @@ evodevo_postnatal_hist <- evodevo_hist %>%
     postnatal_region = sub("-.*", "", evodevo_postnatal_group)
   )
 
-# Calculate mean PSI across all postnatal samples within each broad brain
-# region. This produces a single Forebrain and Hindbrain value per event,
-# rather than separate values for each postnatal developmental stage.
-create_collapsed_postnatal_psi <- function(df, event_type) {
-  postnatal_df <- df %>%
-    dplyr::filter(sample_id %in% evodevo_postnatal_hist$Kids_First_Biospecimen_ID)
+# create empty lists to store PSI matrices and per-sample junction tables
+postnatal_stage_psi_list <- list()
+collapsed_postnatal_psi_list <- list()
+prenatal_week_psi_list <- list()
+junction_list <- list()
 
-  create_psi_matrix(
-    postnatal_df,
-    event_type = event_type,
-    hist = evodevo_postnatal_hist,
-    group_col = "postnatal_region",
-    id_col = "Kids_First_Biospecimen_ID"
-  )
+for (event in names(rmats_files)) {
+  
+  print(glue::glue("Loading {event} rMATS..."))
+  
+  # Load rMATS results, update sample ID, filter for evo-devo control samples,
+  # and convert start coordinates to one-based
+  rmats_df <- load_rmats(rmats_files[[event]],
+                         event_type = event,
+                         sample_ids = evodevo_hist$Kids_First_Biospecimen_ID,
+                         cache_file = file.path(ctrl_rmats_dir,
+                                                glue::glue("evodevo-cohort-filtered-rmats_{event}.parquet")))
+  
+  # Build long-form PSI table once, then summarize for each grouping
+  psi_df <- create_psi_df(rmats_df, event_type = event)
+  
+  # mean PSI across postnatal samples within brain region AND developmental
+  # stage, matching the "-stage-" junction CPM matrices below.
+  # This groups on evodevo_postnatal_stage_group, not evodevo_postnatal_group:
+  # the latter is primary_site alone (no stage), so grouping on it returns the
+  # same Forebrain/Hindbrain matrix the collapsed grouping already produces.
+  postnatal_stage_psi_list[[event]] <- summarize_psi(psi_df,
+                                               hist = evodevo_postnatal_hist,
+                                               id_col = "Kids_First_Biospecimen_ID",
+                                               group_col = "evodevo_postnatal_stage_group") %>%
+    dplyr::mutate(splicing_case = event)
+  
+  # mean PSI across all postnatal samples within each broad brain region
+  # (a single Forebrain and Hindbrain value per event, rather than separate
+  # values for each postnatal developmental stage)
+  collapsed_postnatal_psi_list[[event]] <- summarize_psi(psi_df,
+                                                         hist = evodevo_postnatal_hist,
+                                                         id_col = "Kids_First_Biospecimen_ID",
+                                                         group_col = "postnatal_region") %>%
+    dplyr::mutate(splicing_case = event)
+  
+  # median PSI for prenatal samples by region and developmental stage
+  prenatal_week_psi_list[[event]] <- summarize_psi(psi_df,
+                                                   hist = evodevo_prenatal_hist,
+                                                   id_col = "Kids_First_Biospecimen_ID",
+                                                   group_col = "evodevo_prenatal_week_group",
+                                                   summary_fun = "median") %>%
+    dplyr::mutate(splicing_case = event)
+  
+  rm(psi_df)
+  
+  # Define junction IDs and build the long-form junction table (one row per
+  # sample x junction)
+  junction_list[[event]] <- create_junction_df(define_junctions_targets(rmats_df,
+                                                                        event_type = event),
+                                               event_type = event)
+  
+  rm(rmats_df)
+  gc()
+  
 }
 
-# Load rMATS SE results
-se_df <- qs2::qs_read(se_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id),
-                exonStart_0base = exonStart_0base + 1,
-                upstreamES = upstreamES + 1,
-                downstreamES = downstreamES + 1) %>%
-  dplyr::filter(sample_id %in% evodevo_hist$Kids_First_Biospecimen_ID)
-
-# create average PSI matrix across postnatal samples within brain regions
-se_postnatal_psi_mat <- create_psi_matrix(se_df %>%
-                                            dplyr::filter(sample_id %in% evodevo_postnatal_hist$Kids_First_Biospecimen_ID),
-                                          event_type = "SE",
-                                          hist = evodevo_postnatal_hist,
-                                          group_col = "evodevo_postnatal_group",
-                                          id_col = "Kids_First_Biospecimen_ID")
-
-se_collapsed_postnatal_psi <- create_collapsed_postnatal_psi(se_df, "SE")
-
-# create median PSI matrix for prenatal samples by region and developmental stage
-se_prenatal_week_psi_mat <- create_psi_matrix(se_df %>%
-                                                dplyr::filter(sample_id %in% evodevo_prenatal_hist$Kids_First_Biospecimen_ID),
-                                              event_type = "SE",
-                                              hist = evodevo_prenatal_hist,
-                                              group_col = "evodevo_prenatal_week_group",
-                                              id_col = "Kids_First_Biospecimen_ID",
-                                              aggregation_fun = median)
-
-# Define SE junction and target IDs, and select relevant columns 
-se_df <- define_junctions_targets(se_df,
-                                  event_type = "SE")
-
-# Extract all junctions and pivot longer
-se_junction_df <- create_junction_df(se_df, 
-                                     event_type = "SE")
-
-# Load retained intron (RI) rMATS results, update sample ID, and filter for brain under40
-ri_df <- qs2::qs_read(ri_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id),
-                upstreamES = upstreamES + 1,
-                downstreamES = downstreamES + 1) %>%
-  dplyr::filter(sample_id %in% evodevo_hist$Kids_First_Biospecimen_ID)
-
-# create average PSI matrix across postnatal samples within brain regions
-ri_postnatal_psi_mat <- create_psi_matrix(ri_df %>%
-                                            dplyr::filter(sample_id %in% evodevo_postnatal_hist$Kids_First_Biospecimen_ID),
-                                          event_type = "RI",
-                                          hist = evodevo_postnatal_hist,
-                                          group_col = "evodevo_postnatal_group",
-                                          id_col = "Kids_First_Biospecimen_ID")
-
-ri_collapsed_postnatal_psi <- create_collapsed_postnatal_psi(ri_df, "RI")
-
-# create median PSI matrix for prenatal samples by region and developmental stage
-ri_prenatal_week_psi_mat <- create_psi_matrix(ri_df %>%
-                                                dplyr::filter(sample_id %in% evodevo_prenatal_hist$Kids_First_Biospecimen_ID),
-                                              event_type = "RI",
-                                              hist = evodevo_prenatal_hist,
-                                              group_col = "evodevo_prenatal_week_group",
-                                              id_col = "Kids_First_Biospecimen_ID",
-                                              aggregation_fun = median)
-
-# define columns specifying junction coordinates and retain only relevant columns
-ri_df <- define_junctions_targets(ri_df,
-                                  event_type = "RI")
-
-# Build the long-form junction table, merging data from:
-# upstream-intron 
-# intron-downstream
-# upstream-downstream junctions
-ri_junction_df <- create_junction_df(ri_df,
-                                     event_type = "RI")
-
-# A3SS events, modify sample ID and filter out cell samples 
-a3ss_df <- qs2::qs_read(a3ss_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id), 
-                flankingES = flankingES + 1,
-                longExonStart_0base = longExonStart_0base + 1,
-                shortES = shortES + 1) %>%
-  dplyr::filter(sample_id %in% evodevo_hist$Kids_First_Biospecimen_ID)
-
-# create average PSI matrix across postnatal samples within brain regions
-a3ss_postnatal_psi_mat <- create_psi_matrix(a3ss_df %>%
-                                              dplyr::filter(sample_id %in% evodevo_postnatal_hist$Kids_First_Biospecimen_ID),
-                                            event_type = "A3SS",
-                                            hist = evodevo_postnatal_hist,
-                                            group_col = "evodevo_postnatal_group",
-                                            id_col = "Kids_First_Biospecimen_ID")
-
-a3ss_collapsed_postnatal_psi <- create_collapsed_postnatal_psi(a3ss_df, "A3SS")
-
-# create median PSI matrix for prenatal samples by region and developmental stage
-a3ss_prenatal_week_psi_mat <- create_psi_matrix(a3ss_df %>%
-                                                  dplyr::filter(sample_id %in% evodevo_prenatal_hist$Kids_First_Biospecimen_ID),
-                                                event_type = "A3SS",
-                                                hist = evodevo_prenatal_hist,
-                                                group_col = "evodevo_prenatal_week_group",
-                                                id_col = "Kids_First_Biospecimen_ID",
-                                                aggregation_fun = median)
-
-# define junction coordinates and filter for relevant columns
-a3ss_df <- define_junctions_targets(a3ss_df,
-                                    event_type = "A3SS")
-
-# pivot longer for single row per unique sample & junction 
-a3ss_junction_df <- create_junction_df(a3ss_df,
-                                       event_type = "A3SS")
-
-# A5SS events
-a5ss_df <- qs2::qs_read(a5ss_file) %>%
-  dplyr::mutate(sample_id = sub("_.*", "", sample_id), 
-                flankingES = flankingES + 1,
-                longExonStart_0base = longExonStart_0base + 1,
-                shortES = shortES + 1) %>%
-  dplyr::filter(sample_id %in% evodevo_hist$Kids_First_Biospecimen_ID)
-
-# create average PSI matrix across postnatal samples within brain regions
-a5ss_postnatal_psi_mat <- create_psi_matrix(a5ss_df %>%
-                                              dplyr::filter(sample_id %in% evodevo_postnatal_hist$Kids_First_Biospecimen_ID),
-                                            event_type = "A5SS",
-                                            hist = evodevo_postnatal_hist,
-                                            group_col = "evodevo_postnatal_group",
-                                            id_col = "Kids_First_Biospecimen_ID")
-
-a5ss_collapsed_postnatal_psi <- create_collapsed_postnatal_psi(a5ss_df, "A5SS")
-
-# create median PSI matrix for prenatal samples by region and developmental stage
-a5ss_prenatal_week_psi_mat <- create_psi_matrix(a5ss_df %>%
-                                                  dplyr::filter(sample_id %in% evodevo_prenatal_hist$Kids_First_Biospecimen_ID),
-                                                event_type = "A5SS",
-                                                hist = evodevo_prenatal_hist,
-                                                group_col = "evodevo_prenatal_week_group",
-                                                id_col = "Kids_First_Biospecimen_ID",
-                                                aggregation_fun = median)
-
-# define junction coordinates and filter for relevant columns 
-a5ss_df <- define_junctions_targets(a5ss_df,
-                                    event_type = "A5SS")
-
-# pivot longer for single row per unique sample & junction 
-a5ss_junction_df <- create_junction_df(a5ss_df,
-                                       event_type = "A5SS")
-
-junction_list <- list("se" = se_junction_df,
-                      "ri" = ri_junction_df,
-                      "a3ss" = a3ss_junction_df,
-                      "a5ss" = a5ss_junction_df)
-
-# convert read cts and hist to data tables
-evodevo_prenatal_hist_dt <- as.data.table(evodevo_prenatal_hist)
-evodevo_postnatal_hist_dt <- as.data.table(evodevo_postnatal_hist)
+# Merge junctions across event types
+merged_junction_df <- rbindlist(junction_list, use.names = TRUE)
+rm(junction_list)
 
 evodevo_read_cts <- read_tsv(read_file) %>%
   dplyr::mutate(sample_id = sub("_.*", "", sample_id))
 
-# create empty list to scores junction cpm matrices
-junction_postnatal_mat_list <- list()
-junction_prenatal_week_mat_list <- list()
-junction_postnatal_sd_list <- list()
-junction_prenatal_week_sd_list <- list()
-junction_postnatal_stage_mat_list <- list()
-junction_postnatal_stage_sd_list <- list()
+# Collapse junctions reported by more than one splice event to the maximum
+# count per sample, and calculate per-sample CPM once for all groupings
+junction_cpm_df <- compute_junction_cpm(merged_junction_df, evodevo_read_cts)
+rm(merged_junction_df)
+gc()
 
-# loop through junction dfs to generate matrices
-for (event in names(junction_list)){
-  
-  # define current junction df
-  junction_df <- junction_list[[event]]
-  prenatal_junction_df <- junction_df[
-    sample_id %in% evodevo_prenatal_hist_dt$Kids_First_Biospecimen_ID
-  ]
-  postnatal_junction_df <- junction_df[
-    sample_id %in% evodevo_postnatal_hist_dt$Kids_First_Biospecimen_ID
-  ]
-  
-  # run `generate_norm_junction_mat` to obtain normalized CPM matrices
-  
-  # across postnatal samples within brain regions:
-  junction_postnatal_mat_list[[event]] <- generate_norm_junction_mat(postnatal_junction_df,
-                                                                      evodevo_read_cts,
-                                                                      evodevo_postnatal_hist_dt,
-                                                                      group_col = "evodevo_postnatal_group",
-                                                                      id_col = "Kids_First_Biospecimen_ID")
+# Junction CPM matrix groupings: grouping column, sample histology, summary
+# function, and output file prefix
+junction_groupings <- list(
+  list(group_col = "evodevo_postnatal_group", hist = evodevo_postnatal_hist,
+       summary_fun = "mean", prefix = "evodevo-merged-postnatal"),
+  list(group_col = "evodevo_postnatal_stage_group", hist = evodevo_postnatal_hist,
+       summary_fun = "mean", prefix = "evodevo-merged-postnatal-stage"),
+  list(group_col = "evodevo_prenatal_week_group", hist = evodevo_prenatal_hist,
+       summary_fun = "median", prefix = "evodevo-merged-prenatal-week-binned")
+)
 
-  # across postnatal samples within brain region and stage:
-  junction_postnatal_stage_mat_list[[event]] <- generate_norm_junction_mat(postnatal_junction_df,
-                                                                            evodevo_read_cts,
-                                                                            evodevo_postnatal_hist_dt,
-                                                                            group_col = "evodevo_postnatal_stage_group",
-                                                                            id_col = "Kids_First_Biospecimen_ID")
-
-  # by prenatal region and developmental stage:
-  junction_prenatal_week_mat_list[[event]] <- generate_norm_junction_mat(prenatal_junction_df,
-                                                                           evodevo_read_cts,
-                                                                           evodevo_prenatal_hist_dt,
-                                                                           group_col = "evodevo_prenatal_week_group",
-                                                                           id_col = "Kids_First_Biospecimen_ID",
-                                                                           aggregation_fun = median)
+# Generate and save mean (postnatal) or median (prenatal) junction CPM and CPM SD matrices
+for (grouping in junction_groupings) {
   
-  # run `generate_junction_sd_mat` to obtain desired normalized sd cpm matrix
+  print(glue::glue("Generating {grouping$prefix} junction CPM matrices..."))
   
-  # across postnatal samples within brain regions:
-  junction_postnatal_sd_list[[event]] <- generate_junction_sd_mat(postnatal_junction_df,
-                                                                    evodevo_read_cts,
-                                                                    evodevo_postnatal_hist_dt,
-                                                                    group_col = "evodevo_postnatal_group",
-                                                                    id_col = "Kids_First_Biospecimen_ID")
-
-  # across postnatal samples within brain region and stage:
-  junction_postnatal_stage_sd_list[[event]] <- generate_junction_sd_mat(postnatal_junction_df,
-                                                                          evodevo_read_cts,
-                                                                          evodevo_postnatal_hist_dt,
-                                                                          group_col = "evodevo_postnatal_stage_group",
-                                                                          id_col = "Kids_First_Biospecimen_ID")
-
-  # by prenatal region and developmental stage:
-  junction_prenatal_week_sd_list[[event]] <- generate_junction_sd_mat(prenatal_junction_df,
-                                                                        evodevo_read_cts,
-                                                                        evodevo_prenatal_hist_dt,
-                                                                        group_col = "evodevo_prenatal_week_group",
-                                                                        id_col = "Kids_First_Biospecimen_ID")
+  junction_mats <- summarize_junction_cpm(junction_cpm_df,
+                                          hist = grouping$hist,
+                                          group_col = grouping$group_col,
+                                          id_col = "Kids_First_Biospecimen_ID",
+                                          summary_fun = grouping$summary_fun)
+  
+  arrow::write_parquet(junction_mats$ct,
+                       file.path(results_dir,
+                                 glue::glue("{grouping$prefix}-norm-junction-ct-mat.parquet")),
+                       compression = "zstd")
+  
+  arrow::write_parquet(junction_mats$sd,
+                       file.path(results_dir,
+                                 glue::glue("{grouping$prefix}-norm-junction-sd-mat.parquet")),
+                       compression = "zstd")
   
 }
 
-# Merge and save mean junction CPM matrix across postnatal samples within brain regions.
-merged_norm_postnatal_junction_mat <- junction_postnatal_mat_list[["se"]] %>%
-  bind_rows(junction_postnatal_mat_list[["ri"]],
-            junction_postnatal_mat_list[["a3ss"]],
-            junction_postnatal_mat_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
+# Merge and save PSI matrices
+# The three PSI matrices mirror the three junction CPM groupings above:
+#   collapsed  <-> evodevo-merged-postnatal-norm-junction-*        (region)
+#   stage      <-> evodevo-merged-postnatal-stage-norm-junction-*  (region-stage)
+#   prenatal   <-> evodevo-merged-prenatal-week-binned-norm-junction-*
+psi_outputs <- list(
+  "evodevo-merged-postnatal-stage-psi-mat.parquet" = postnatal_stage_psi_list,
+  "evodevo-merged-postnatal-collapsed-psi-mat.parquet" = collapsed_postnatal_psi_list,
+  "evodevo-merged-prenatal-week-binned-psi-mat.parquet" = prenatal_week_psi_list
+)
 
-arrow::write_parquet(merged_norm_postnatal_junction_mat,
-             file.path(results_dir,
-                       "evodevo-merged-postnatal-norm-junction-ct-mat.parquet"),
-             compression = "zstd")
-
-# Merge and save mean junction CPM matrix for postnatal brain region/stage groups.
-merged_norm_postnatal_stage_junction_mat <- junction_postnatal_stage_mat_list[["se"]] %>%
-  bind_rows(junction_postnatal_stage_mat_list[["ri"]],
-            junction_postnatal_stage_mat_list[["a3ss"]],
-            junction_postnatal_stage_mat_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
-
-arrow::write_parquet(merged_norm_postnatal_stage_junction_mat,
-             file.path(results_dir,
-                       "evodevo-merged-postnatal-stage-norm-junction-ct-mat.parquet"),
-             compression = "zstd")
-
-# Merge and save median junction CPM matrix for prenatal region/developmental-stage groups.
-merged_norm_prenatal_week_junction_mat <- junction_prenatal_week_mat_list[["se"]] %>%
-  bind_rows(junction_prenatal_week_mat_list[["ri"]],
-            junction_prenatal_week_mat_list[["a3ss"]],
-            junction_prenatal_week_mat_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
-
-arrow::write_parquet(merged_norm_prenatal_week_junction_mat,
-             file.path(results_dir,
-                       "evodevo-merged-prenatal-week-binned-norm-junction-ct-mat.parquet"),
-             compression = "zstd")
-
-# Merge and save junction CPM SD matrix across postnatal samples within brain regions.
-merged_postnatal_junction_sd_mat <- junction_postnatal_sd_list[["se"]] %>%
-  bind_rows(junction_postnatal_sd_list[["ri"]],
-            junction_postnatal_sd_list[["a3ss"]],
-            junction_postnatal_sd_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
-
-arrow::write_parquet(merged_postnatal_junction_sd_mat,
-             file.path(results_dir,
-                       "evodevo-merged-postnatal-norm-junction-sd-mat.parquet"),
-             compression = "zstd")
-
-# Merge and save junction CPM SD matrix for postnatal brain region/stage groups.
-merged_postnatal_stage_junction_sd_mat <- junction_postnatal_stage_sd_list[["se"]] %>%
-  bind_rows(junction_postnatal_stage_sd_list[["ri"]],
-            junction_postnatal_stage_sd_list[["a3ss"]],
-            junction_postnatal_stage_sd_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
-
-arrow::write_parquet(merged_postnatal_stage_junction_sd_mat,
-             file.path(results_dir,
-                       "evodevo-merged-postnatal-stage-norm-junction-sd-mat.parquet"),
-             compression = "zstd")
-
-# Merge and save junction CPM SD matrix for prenatal region/developmental-stage groups.
-merged_prenatal_week_junction_sd_mat <- junction_prenatal_week_sd_list[["se"]] %>%
-  bind_rows(junction_prenatal_week_sd_list[["ri"]],
-            junction_prenatal_week_sd_list[["a3ss"]],
-            junction_prenatal_week_sd_list[["a5ss"]]) %>%
-  distinct(junction, .keep_all = TRUE)
-
-arrow::write_parquet(merged_prenatal_week_junction_sd_mat,
-             file.path(results_dir,
-                       "evodevo-merged-prenatal-week-binned-norm-junction-sd-mat.parquet"),
-             compression = "zstd")
-
-# Merge and save PSI matrix across postnatal samples within brain regions.
-merged_postnatal_psi_mat <- se_postnatal_psi_mat %>%
-  dplyr::mutate(splicing_case = "SE") %>%
-  bind_rows(ri_postnatal_psi_mat %>%
-              dplyr::mutate(splicing_case = "RI"),
-            a3ss_postnatal_psi_mat %>%
-              dplyr::mutate(splicing_case = "A3SS"),
-            a5ss_postnatal_psi_mat %>%
-              dplyr::mutate(splicing_case = "A5SS")) %>%
-  dplyr::select(splice_id, splicing_case, everything())
-
-arrow::write_parquet(merged_postnatal_psi_mat,
-             file.path(results_dir,
-                       "evodevo-merged-postnatal-psi-mat.parquet"),
-             compression = "zstd")
-
-# Merge and save mean PSI matrices collapsed across postnatal stages within
-# each broad brain region.
-merged_collapsed_postnatal_psi_mat <- se_collapsed_postnatal_psi %>%
-  dplyr::mutate(splicing_case = "SE") %>%
-  bind_rows(ri_collapsed_postnatal_psi %>%
-              dplyr::mutate(splicing_case = "RI"),
-            a3ss_collapsed_postnatal_psi %>%
-              dplyr::mutate(splicing_case = "A3SS"),
-            a5ss_collapsed_postnatal_psi %>%
-              dplyr::mutate(splicing_case = "A5SS")) %>%
-  dplyr::select(splice_id, splicing_case, everything())
-
-arrow::write_parquet(merged_collapsed_postnatal_psi_mat,
-             file.path(results_dir,
-                       "evodevo-merged-postnatal-collapsed-psi-mat.parquet"),
-             compression = "zstd")
-
-merged_prenatal_week_psi_mat <- se_prenatal_week_psi_mat %>%
-  dplyr::mutate(splicing_case = "SE") %>%
-  bind_rows(ri_prenatal_week_psi_mat %>%
-              dplyr::mutate(splicing_case = "RI"),
-            a3ss_prenatal_week_psi_mat %>%
-              dplyr::mutate(splicing_case = "A3SS"),
-            a5ss_prenatal_week_psi_mat %>%
-              dplyr::mutate(splicing_case = "A5SS")) %>%
-  dplyr::select(splice_id, splicing_case, everything())
-
-arrow::write_parquet(merged_prenatal_week_psi_mat,
-             file.path(results_dir,
-                       "evodevo-merged-prenatal-week-binned-psi-mat.parquet"),
-             compression = "zstd")
+for (psi_file in names(psi_outputs)) {
+  
+  merged_psi_mat <- bind_rows(psi_outputs[[psi_file]]) %>%
+    dplyr::select(splice_id, splicing_case, everything())
+  
+  arrow::write_parquet(merged_psi_mat,
+                       file.path(results_dir, psi_file),
+                       compression = "zstd")
+  
+}
 
 # print session info
 sessionInfo()
