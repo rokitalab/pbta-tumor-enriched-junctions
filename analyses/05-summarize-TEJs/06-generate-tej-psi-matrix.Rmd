@@ -108,7 +108,7 @@ a5ss_splice_event_df <- read_cohort_rmats("A5SS",
                                             "shortES", "shortEE", "flankingES",
                                             "flankingEE", "strand"),
                                           end_col = "longExonEnd") %>%
-  dplyr::mutate(splice_id = glue::glue("{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}")) %>%
+  dplyr::mutate(splice_id = glue::glue("{chr}:{longExonStart_0base + 1L}-{longExonEnd}_{shortES + 1L}-{shortEE}_{flankingES + 1L}-{flankingEE}_{strand}")) %>%
   dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %>%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
@@ -117,7 +117,7 @@ a3ss_splice_event_df <- read_cohort_rmats("A3SS",
                                             "shortES", "shortEE", "flankingES",
                                             "flankingEE", "strand"),
                                           end_col = "longExonEnd") %>%
-  dplyr::mutate(splice_id = glue::glue("{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}")) %>%
+  dplyr::mutate(splice_id = glue::glue("{chr}:{longExonStart_0base + 1L}-{longExonEnd}_{shortES + 1L}-{shortEE}_{flankingES + 1L}-{flankingEE}_{strand}")) %>%
   dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %>%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
@@ -126,7 +126,7 @@ ri_splice_event_df <- read_cohort_rmats("RI",
                                           "upstreamES", "upstreamEE", "downstreamES",
                                           "downstreamEE", "strand"),
                                         end_col = "riExonEnd") %>%
-  dplyr::mutate(splice_id = glue::glue("{chr}:{riExonStart_0base}-{riExonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}")) %>%
+  dplyr::mutate(splice_id = glue::glue("{chr}:{riExonStart_0base}-{riExonEnd}_{upstreamES + 1L}-{upstreamEE}_{downstreamES + 1L}-{downstreamEE}_{strand}")) %>%
   dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %>%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
@@ -135,7 +135,7 @@ se_splice_event_df <- read_cohort_rmats("SE",
                                           "upstreamES", "upstreamEE", "downstreamES",
                                           "downstreamEE", "strand"),
                                         end_col = "exonEnd") %>%
-  dplyr::mutate(splice_id = glue::glue("{chr}:{exonStart_0base + 1}-{exonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}")) %>%
+  dplyr::mutate(splice_id = glue::glue("{chr}:{exonStart_0base + 1L}-{exonEnd}_{upstreamES + 1L}-{upstreamEE}_{downstreamES + 1L}-{downstreamEE}_{strand}")) %>%
   dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %>%
   dplyr::select(sample_id, splice_id, IncLevel1)
 ```
