@@ -86,8 +86,12 @@ print(glue::glue("Loaded {n_samples_surveyed} PBTA samples and ",
                  "{nrow(pbta_junction_df)} PBTA junction rows."))
 
 # Splice boundary (intron) for each distinct junction. Junctions sharing a
-# boundary share an integer boundary code.
-jc_boundary <- sub(".*-(.*)-.*", "\\1", jc_levels)
+# boundary share an integer boundary code. The chromosome is part of the
+# boundary: the same coordinate pair occurs on more than one chromosome (the
+# X/Y pseudoautosomal regions share coordinates in GRCh38), and those are
+# distinct boundaries that must not be matched to each other.
+jc_boundary <- paste0(sub(":.*", "", jc_levels), ":",
+                      sub(".*-(.*)-.*", "\\1", jc_levels))
 jc_boundary_code <- match(jc_boundary, unique(jc_boundary))
 
 # Load ctrl matrices

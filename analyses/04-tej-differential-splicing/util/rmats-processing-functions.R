@@ -41,9 +41,11 @@ define_event_junctions <- function(event_key, event_type) {
   if (event_type == "SE") {
 
     # convert starts to one-based
-    ek[, `:=`(es = exonStart_0base + 1,
-              ues = upstreamES + 1,
-              des = downstreamES + 1)]
+    # as.integer()/1L keep these integer: a double coordinate can render in
+    # scientific notation when pasted (e.g. 185000000 -> "1.85e+08")
+    ek[, `:=`(es = as.integer(exonStart_0base) + 1L,
+              ues = as.integer(upstreamES) + 1L,
+              des = as.integer(downstreamES) + 1L)]
 
     ek[, splice_id := paste0(chr, ":", es, "-", exonEnd, "_",
                              ues, "-", upstreamEE, "_",
@@ -61,8 +63,10 @@ define_event_junctions <- function(event_key, event_type) {
   } else if (event_type == "RI") {
 
     # convert flanking exon starts to one-based
-    ek[, `:=`(ues = upstreamES + 1,
-              des = downstreamES + 1)]
+    # as.integer()/1L keep these integer: a double coordinate can render in
+    # scientific notation when pasted (e.g. 185000000 -> "1.85e+08")
+    ek[, `:=`(ues = as.integer(upstreamES) + 1L,
+              des = as.integer(downstreamES) + 1L)]
 
     ek[, splice_id := paste0(chr, ":", riExonStart_0base, "-", riExonEnd, "_",
                              ues, "-", upstreamEE, "_",
@@ -80,9 +84,11 @@ define_event_junctions <- function(event_key, event_type) {
   } else if (event_type %in% c("A3SS", "A5SS")) {
 
     # convert starts to one-based
-    ek[, `:=`(les = longExonStart_0base + 1,
-              ses = shortES + 1,
-              fes = flankingES + 1)]
+    # as.integer()/1L keep these integer: a double coordinate can render in
+    # scientific notation when pasted (e.g. 185000000 -> "1.85e+08")
+    ek[, `:=`(les = as.integer(longExonStart_0base) + 1L,
+              ses = as.integer(shortES) + 1L,
+              fes = as.integer(flankingES) + 1L)]
 
     ek[, splice_id := paste0(chr, ":", les, "-", longExonEnd, "_",
                              ses, "-", shortEE, "_",
