@@ -306,58 +306,25 @@ n_samples_by_jc <- tabulate(ts_pair_keys %/% n_sample_levels + 1,
                             nbins = length(jc_levels))
 rm(ts_rows, ts_pair_keys)
 
-# import exon features from the gtf
-gtf <- rtracklayer::import(file.path(data_dir,
-                                     "gencode.v39.primary_assembly.annotation.gtf.gz"),
-                           feature.type = "exon", colnames = "type")
-
-# define exon starts and ends
-gtf_df <- as.data.frame(gtf)
-starts <- unique(paste0(gtf_df$seqnames, ":", gtf_df$start))
-ends <- unique(paste0(gtf_df$seqnames, ":", gtf_df$end))
-rm(gtf, gtf_df)
-
-# annotate junctions to exon boundaries and count samples
-ts_junction_ct_df <- ts_junctions %>%
-  dplyr::mutate(n_samples = n_samples_by_jc[match(junction, jc_levels)],
-                up_bound = paste0(chr, ":", up_coord),
-                down_bound = paste0(chr, ":", down_coord),
-                # determine if junction bounds are annotated
-                up_bound_annotated = if_else(up_bound %in% ends, "Yes", "No"),
-                down_bound_annotated = if_else(down_bound %in% starts, "Yes", "No"))
-
-# Filter novel splice-site junctions to those present in <25% of the
-# currently surveyed cohort.
-ts_junction_ct_df <- ts_junction_ct_df %>%
-  dplyr::mutate(novel_ss_usage = case_when(
-    (up_bound_annotated == "No" | down_bound_annotated == "No") & up_bound != down_bound ~ "Yes",
-    up_bound_annotated == "No" & down_bound_annotated == "No" ~ "Yes",
-    TRUE ~ "No"
-  )) %>%
-  dplyr::filter(n_samples < novel_junction_sample_cutoff,
-                novel_ss_usage == "Yes")
-
-# get all ts junctions meeting criteria above
-final_ts_idx <- match(ts_junction_ct_df$junction, jc_levels)
-jc_novel_ss_usage <- rep(NA_character_, length(jc_levels))
-jc_novel_ss_usage[final_ts_idx] <- ts_junction_ct_df$novel_ss_usage
-na_ctrl_rows <- which(!is.na(jc_novel_ss_usage)[jc_code])
+# Retain tumor-specific junctions present in <25% of the currently surveyed
+# cohort. No splice-site annotation requirement is applied.
+final_ts_idx <- match(ts_junctions$junction, jc_levels)
+final_ts_idx <- final_ts_idx[n_samples_by_jc[final_ts_idx] < novel_junction_sample_cutoff]
+is_final_ts_jc <- rep(FALSE, length(jc_levels))
+is_final_ts_jc[final_ts_idx] <- TRUE
+na_ctrl_rows <- which(is_final_ts_jc[jc_code])
 
 tejs_na_ctrl <- tibble(
   junction = as.character(pbta_junction_df$junction[na_ctrl_rows]),
   sample_id = as.character(pbta_junction_df$sample_id[na_ctrl_rows]),
   junction_count = pbta_junction_df$junction_count[na_ctrl_rows],
   junction_cpm = pbta_junction_df$junction_cpm[na_ctrl_rows],
-  novel_ss_usage = jc_novel_ss_usage[jc_code[na_ctrl_rows]],
   # Define the shared splice boundary here too, so it is retained after these
   # no-control junctions are appended to the control-compared calls.
-  boundary = jc_boundary[jc_code[na_ctrl_rows]]
-) %>%
-  dplyr::mutate(criteria = case_when(
-                  novel_ss_usage == "Yes" ~ "No ctrl expr, novel SS usage",
-                  TRUE ~ "No ctrl expr"
-                  ),
-                junction_preference = "Tumor-enriched")
+  boundary = jc_boundary[jc_code[na_ctrl_rows]],
+  criteria = "No ctrl expr",
+  junction_preference = "Tumor-enriched"
+)
 
 # append above junctions to merged enr jc df
 merged_enr_jc_df <- merged_enr_jc_df %>%

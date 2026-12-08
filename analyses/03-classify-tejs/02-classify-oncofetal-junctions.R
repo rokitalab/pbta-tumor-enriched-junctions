@@ -173,14 +173,17 @@ merged_enr_jc_annot_df <- merged_enr_jc_df %>%
 write_tsv(merged_enr_jc_annot_df,
           file.path(results_dir, "tumor-enriched-oncofetal-splice-junctions.tsv.gz"))
 
-# Create and write a BED file for downstream protein-domain annotation.
+# Create and write a BED file of junction introns for downstream
+# protein-domain annotation. up_jc_end and down_jc_start are 1-based exon
+# boundaries, so the 0-based half-open intron is [up_jc_end, down_jc_start - 1).
+# Zero-length junctions (up_jc_end == down_jc_start) have no intron and are
+# excluded.
 jc_bed_df <- merged_enr_jc_annot_df %>%
-  dplyr::mutate(up_jc_end = as.integer(up_jc_end),
-                down_jc_start = as.integer(down_jc_start)) %>%
-  dplyr::select(chr, up_jc_end, down_jc_start, junction, junction_preference,
-                strand) %>%
-  dplyr::rename(start = up_jc_end, end = down_jc_start,
-                preference = junction_preference, id = junction) %>%
+  dplyr::mutate(start = as.integer(up_jc_end),
+                end = as.integer(down_jc_start) - 1L) %>%
+  dplyr::filter(end > start) %>%
+  dplyr::select(chr, start, end, id = junction,
+                preference = junction_preference, strand) %>%
   distinct()
 
 write.table(jc_bed_df,

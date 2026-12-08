@@ -1646,13 +1646,13 @@ values) for each TEJ-associated splice event</li>
 </ul>
 <p>load necessary packages</p>
 <pre class="r"><code>library(tidyverse)</code></pre>
-<pre><code>## ── Attaching core tidyverse packages ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── tidyverse 2.0.0 ──
+<pre><code>## ── Attaching core tidyverse packages ──────────────────────────────────────────── tidyverse 2.0.0 ──
 ## ✔ dplyr     1.1.4     ✔ readr     2.1.5
 ## ✔ forcats   1.0.0     ✔ stringr   1.5.1
 ## ✔ ggplot2   3.5.1     ✔ tibble    3.2.1
 ## ✔ lubridate 1.9.3     ✔ tidyr     1.3.1
 ## ✔ purrr     1.0.2     
-## ── Conflicts ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── tidyverse_conflicts() ──
+## ── Conflicts ────────────────────────────────────────────────────────────── tidyverse_conflicts() ──
 ## ✖ dplyr::filter() masks stats::filter()
 ## ✖ dplyr::lag()    masks stats::lag()
 ## ℹ Use the conflicted package (&lt;http://conflicted.r-lib.org/&gt;) to force all conflicts to become errors</code></pre>
@@ -1708,8 +1708,8 @@ cohort_hist_file &lt;- file.path(root_dir,
                               &quot;cohort-histologies.tsv&quot;)</code></pre>
 <p>Wrangle data</p>
 <pre class="r"><code>tej_df &lt;- read_tsv(tej_file)</code></pre>
-<pre><code>## Rows: 851157 Columns: 66
-## ── Column specification ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+<pre><code>## Rows: 891430 Columns: 66
+## ── Column specification ────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
 ## chr (35): Kids_First_Biospecimen_ID, junction, chr, strand, gene_symbol, jun...
 ## dbl (31): junction_cpm, gene_tpm, junction_count, min_cpm_fc_all, min_cpm_sn...
@@ -1718,7 +1718,7 @@ cohort_hist_file &lt;- file.path(root_dir,
 ## ℹ Specify the column types or set `show_col_types = FALSE` to quiet this message.</code></pre>
 <pre class="r"><code>cohort_hist &lt;- read_tsv(cohort_hist_file)</code></pre>
 <pre><code>## Rows: 1962 Columns: 37
-## ── Column specification ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+## ── Column specification ────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
 ## chr (36): Kids_First_Biospecimen_ID, Kids_First_Participant_ID, cohort, sub_...
 ## dbl  (1): age_at_diagnosis_days
@@ -1731,8 +1731,8 @@ cohort_hist_file &lt;- file.path(root_dir,
   dplyr::count(junction, splice_id, consensus_jc_event_type) %&gt;%
   dplyr::arrange(desc(n)) %&gt;%
   distinct(junction, .keep_all = TRUE)</code></pre>
-<pre><code>## Rows: 2333877 Columns: 11
-## ── Column specification ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+<pre><code>## Rows: 2516884 Columns: 11
+## ── Column specification ────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
 ## chr (8): id, sample_id, junction, splice_id, event_type_sample, type, consen...
 ## dbl (3): psi, mean_dpsi, deviation
@@ -1769,7 +1769,7 @@ a5ss_splice_event_df &lt;- read_cohort_rmats(&quot;A5SS&quot;,
                                             &quot;shortES&quot;, &quot;shortEE&quot;, &quot;flankingES&quot;,
                                             &quot;flankingEE&quot;, &quot;strand&quot;),
                                           end_col = &quot;longExonEnd&quot;) %&gt;%
-  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}&quot;)) %&gt;%
+  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{longExonStart_0base + 1L}-{longExonEnd}_{shortES + 1L}-{shortEE}_{flankingES + 1L}-{flankingEE}_{strand}&quot;)) %&gt;%
   dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %&gt;%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
@@ -1778,7 +1778,7 @@ a3ss_splice_event_df &lt;- read_cohort_rmats(&quot;A3SS&quot;,
                                             &quot;shortES&quot;, &quot;shortEE&quot;, &quot;flankingES&quot;,
                                             &quot;flankingEE&quot;, &quot;strand&quot;),
                                           end_col = &quot;longExonEnd&quot;) %&gt;%
-  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{longExonStart_0base + 1}-{longExonEnd}_{shortES + 1}-{shortEE}_{flankingES + 1}-{flankingEE}_{strand}&quot;)) %&gt;%
+  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{longExonStart_0base + 1L}-{longExonEnd}_{shortES + 1L}-{shortEE}_{flankingES + 1L}-{flankingEE}_{strand}&quot;)) %&gt;%
   dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %&gt;%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
@@ -1787,7 +1787,7 @@ ri_splice_event_df &lt;- read_cohort_rmats(&quot;RI&quot;,
                                           &quot;upstreamES&quot;, &quot;upstreamEE&quot;, &quot;downstreamES&quot;,
                                           &quot;downstreamEE&quot;, &quot;strand&quot;),
                                         end_col = &quot;riExonEnd&quot;) %&gt;%
-  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{riExonStart_0base}-{riExonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}&quot;)) %&gt;%
+  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{riExonStart_0base}-{riExonEnd}_{upstreamES + 1L}-{upstreamEE}_{downstreamES + 1L}-{downstreamEE}_{strand}&quot;)) %&gt;%
   dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %&gt;%
   dplyr::select(sample_id, splice_id, IncLevel1)
 
@@ -1796,7 +1796,7 @@ se_splice_event_df &lt;- read_cohort_rmats(&quot;SE&quot;,
                                           &quot;upstreamES&quot;, &quot;upstreamEE&quot;, &quot;downstreamES&quot;,
                                           &quot;downstreamEE&quot;, &quot;strand&quot;),
                                         end_col = &quot;exonEnd&quot;) %&gt;%
-  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{exonStart_0base + 1}-{exonEnd}_{upstreamES + 1}-{upstreamEE}_{downstreamES + 1}-{downstreamEE}_{strand}&quot;)) %&gt;%
+  dplyr::mutate(splice_id = glue::glue(&quot;{chr}:{exonStart_0base + 1L}-{exonEnd}_{upstreamES + 1L}-{upstreamEE}_{downstreamES + 1L}-{downstreamEE}_{strand}&quot;)) %&gt;%
   dplyr::filter(splice_id %in% tej_splice_event_key$splice_id) %&gt;%
   dplyr::select(sample_id, splice_id, IncLevel1)</code></pre>
 <p>Create splice event PSI matrix</p>

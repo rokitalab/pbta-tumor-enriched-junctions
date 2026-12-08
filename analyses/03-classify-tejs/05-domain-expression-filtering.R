@@ -56,7 +56,7 @@ enr_jc_df <- read_tsv(enr_jc_file)
 cds_df <- read_tsv(cds_file,
                    col_names = c("chr", "start", "end",
                                  "junction", "junction_preference",
-                                 "strand", "type"))
+                                 "strand"))
 
 # format uniprot annotation df
 uniprot_domain_df <- read_tsv(domain_file) %>%
