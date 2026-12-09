@@ -364,10 +364,15 @@ generate_norm_junction_mat <- function(junction_df,
                                        read_cts,
                                        group_col){
   
-  # in rare cases where junctions are duplicated, calculate max junction counts
+  # Collapse duplicate junction/sample records (the same junction reported by
+  # more than one rMATS event) to their max count before the cast. geneSymbol
+  # is not part of the grouping: one junction can carry different symbol
+  # strings in different events (e.g. "A" and "A,B"), which would leave
+  # duplicate junction/sample pairs and make dcast() default to counting
+  # records instead of returning CPMs.
   junction_df <- junction_df[
     , .(junction_count = max(junction_ct)),
-    by = .(sample_id, geneSymbol, junction)
+    by = .(sample_id, junction)
   ]
   
   # # Merge histology info

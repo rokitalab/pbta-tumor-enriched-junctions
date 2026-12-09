@@ -81,7 +81,7 @@ pfam_domain_df <- read_tsv(pfam_file) %>%
                 pfam_domain_overlap_type = domain_overlap_status,
                 junction_overlaps_pfam_domain = junction_overlaps_domain) %>%
   # select relevant columns to include in final output
-  dplyr::select(junction, pfam_id, pfam_name,
+  dplyr::select(junction, pfam_gene_symbol, pfam_id, pfam_name,
                 pfam_description, pfam_domain_start,
                 pfam_domain_end, pfam_domain_overlap_type,
                 junction_overlaps_pfam_domain)

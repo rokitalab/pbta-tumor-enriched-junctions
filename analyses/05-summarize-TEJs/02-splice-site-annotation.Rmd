@@ -59,6 +59,10 @@ splice_event_file <- file.path(root_dir, "analyses",
                                "04-tej-differential-splicing",
                                "results",
                                "tumor-enriched-oncofetal-junction-diff-splice-event-annotation.tsv.gz")
+
+# PBTA gene TPM, used to choose one gene for TEJs annotated to several genes
+exp_file <- file.path(data_dir,
+                      "pbta_gene-expression-rsem-tpm-collapsed.rds")
 ```
 
 Wrangle data
@@ -118,7 +122,9 @@ symbol_map <- gene_names_v39 %>%
   dplyr::filter(dplyr::n() == 1) %>%
   dplyr::ungroup()
 
-tej_symbols <- unique(na.omit(tej_df$gene_symbol))
+# Individual symbols; rMATS joins the symbols of overlapping genes with ","
+tej_symbols <- unique(str_trim(unlist(strsplit(na.omit(tej_df$gene_symbol),
+                                               ",", fixed = TRUE))))
 renamed <- symbol_map %>%
   dplyr::filter(gene_symbol_v39 %in% tej_symbols,
                 gene_symbol_v39 != gene_symbol_v50)
@@ -128,6 +134,62 @@ print(glue::glue(
   "v50 match (left unchanged); ",
   "{sum(!tej_symbols %in% c(symbol_map$gene_symbol_v39, gene_names_v50$gene_symbol_v50))} ",
   "not found in v50 after translation."
+))
+```
+
+Choose one gene for multi-gene TEJs
+
+rMATS assigns a junction to every gene whose annotation overlaps it, joining their symbols with "," (e.g. `DISC1,TSNAX-DISC1`). Each such TEJ is annotated to the candidate gene with the highest mean TPM across the PBTA samples in which the TEJ is detected. Ties and genes absent from the expression matrix fall back to rMATS order.
+
+```{r}
+# Candidate genes of each multi-gene TEJ, in rMATS order
+candidate_df <- tej_df %>%
+  dplyr::filter(grepl(",", gene_symbol)) %>%
+  distinct(junction, gene_symbol) %>%
+  dplyr::mutate(gene = strsplit(gene_symbol, ",", fixed = TRUE)) %>%
+  unnest(gene) %>%
+  dplyr::mutate(gene = str_trim(gene)) %>%
+  dplyr::group_by(junction) %>%
+  dplyr::mutate(gene_order = dplyr::row_number()) %>%
+  dplyr::ungroup()
+
+# Samples in which each multi-gene TEJ is detected
+candidate_samples <- tej_df %>%
+  dplyr::filter(junction %in% candidate_df$junction) %>%
+  distinct(junction, Kids_First_Biospecimen_ID)
+
+# TPM of candidate genes in those samples
+exp <- readRDS(exp_file)
+exp_sub <- as.matrix(exp[intersect(unique(candidate_df$gene), rownames(exp)),
+                         intersect(unique(candidate_samples$Kids_First_Biospecimen_ID),
+                                   colnames(exp)),
+                         drop = FALSE])
+rm(exp)
+exp_long <- tibble(
+  gene = rep(as.character(rownames(exp_sub)), times = ncol(exp_sub)),
+  Kids_First_Biospecimen_ID = rep(as.character(colnames(exp_sub)),
+                                  each = nrow(exp_sub)),
+  tpm = as.numeric(exp_sub)
+)
+
+gene_mean_tpm <- candidate_df %>%
+  dplyr::select(junction, gene) %>%
+  inner_join(candidate_samples, by = "junction",
+             relationship = "many-to-many") %>%
+  inner_join(exp_long, by = c("gene", "Kids_First_Biospecimen_ID")) %>%
+  dplyr::group_by(junction, gene) %>%
+  dplyr::summarise(mean_tpm = mean(tpm, na.rm = TRUE), .groups = "drop")
+
+# Highest mean TPM first; genes without TPM last; ties in rMATS order
+annotation_gene_df <- candidate_df %>%
+  left_join(gene_mean_tpm, by = c("junction", "gene")) %>%
+  dplyr::arrange(junction, dplyr::desc(mean_tpm), gene_order) %>%
+  distinct(junction, .keep_all = TRUE) %>%
+  dplyr::select(junction, annotation_gene_symbol = gene)
+
+print(glue::glue(
+  "{nrow(annotation_gene_df)} TEJs are annotated to more than one gene; ",
+  "each is assigned its highest-TPM gene."
 ))
 ```
 
@@ -162,10 +224,17 @@ tej_annot_df <- tej_df %>%
   distinct(junction, gene_symbol, preference_code, chr,
            up_jc_start, up_jc_end, down_jc_start, down_jc_end,
            strand) %>%
+  # single gene used for annotation: the highest-TPM gene of multi-gene TEJs
+  dplyr::mutate(annotation_gene_symbol = dplyr::coalesce(
+    annotation_gene_df$annotation_gene_symbol[
+      match(junction, annotation_gene_df$junction)],
+    gene_symbol
+  )) %>%
   # v50 gene symbol, used only to look up exons in the v50 GTF
   dplyr::mutate(gtf_gene_symbol = dplyr::coalesce(
-    symbol_map$gene_symbol_v50[match(gene_symbol, symbol_map$gene_symbol_v39)],
-    gene_symbol
+    symbol_map$gene_symbol_v50[match(annotation_gene_symbol,
+                                     symbol_map$gene_symbol_v39)],
+    annotation_gene_symbol
   )) %>%
   dplyr::mutate(chr = case_when(
     grepl("KI", chr) ~ str_remove(chr, "chr"),
@@ -355,7 +424,16 @@ tej_df <- tej_df %>%
                       junction_name,
                       transcript_id,
                       cassette_status,
-                      junction_in_gencode)) %>%
+                      junction_in_gencode,
+                      annotation_gene_symbol),
+            by = "junction") %>%
+  # gene_symbol becomes the single gene used for the annotation (the
+  # highest-TPM gene of multi-gene TEJs); the original rMATS symbol string is
+  # kept in gene_symbol_all
+  dplyr::mutate(gene_symbol_all = gene_symbol,
+                gene_symbol = annotation_gene_symbol,
+                .after = gene_symbol) %>%
+  dplyr::select(-annotation_gene_symbol) %>%
   dplyr::mutate(
     up_exon = case_when(
       grepl(":exon", junction_name) ~ sapply(

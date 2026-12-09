@@ -9,8 +9,10 @@ output_dir="results"
 gtf_file="../../data/gencode.v50.primary_assembly.annotation.gtf.gz"
 
 # set file names
-# input: 6-column BED of junction introns (chr, 0-based intron start,
-# intron end, junction, junction_preference, strand)
+# input: 6-column BED of junction spans, one row per junction (chr, start,
+# end, junction, junction_preference, strand). [start, end) runs from the last
+# upstream exon base to the first downstream exon base; retained-intron (RI)
+# junctions are the single exon base at the retained-intron boundary.
 input_filename="$output_dir/tumor-enriched-oncofetal-splice-junctions.bed"
 
 # output files
@@ -30,12 +32,12 @@ zcat "$gtf_file" | awk -F'\t' 'BEGIN { OFS = "\t" }
   $3 == "CDS" && $9 ~ /transcript_type "protein_coding"/ { print $1, $4 - 1, $5, ".", ".", $7 }' \
   > "$tmp_dir/cds.bed"
 
-# The two splice-site exon bases of each junction: the last base of the
-# upstream exon [start - 1, start) and the first base of the downstream exon
-# [end, end + 1).
+# The splice-site exon bases of each junction: the last base of the upstream
+# exon [start, start + 1) and the first base of the downstream exon
+# [end - 1, end). For an RI junction both are the same base.
 awk 'BEGIN { OFS = "\t" } {
-  print $1, $2 - 1, $2, $4, $5, $6
-  print $1, $3, $3 + 1, $4, $5, $6
+  print $1, $2, $2 + 1, $4, $5, $6
+  print $1, $3 - 1, $3, $4, $5, $6
 }' "$input_filename" > "$tmp_dir/splice-site-bases.bed"
 
 # A junction is in a coding region when either splice-site exon base lies in
@@ -48,18 +50,34 @@ awk 'BEGIN { FS = OFS = "\t" } NR == FNR { keep[$1] = 1; next } ($4 in keep)' \
 
 ## Run bedtools intersect against extracellular, transmembrane, and
 ## intracellular/cytosolic domains to get domain coordinates.
-# With -wa -wb, columns 1-6 are the junction and columns 7-9 the domain
-# (chr, start, end). Overlaps where the domain lies completely within the
-# junction intron are dropped, and the overlap start/end are appended.
-annotate_domains() {
-  bedtools intersect -a "$output_cds_filename" -b "$1" -wa -wb |
-  awk 'BEGIN { OFS = "\t" } {
+# Normal junctions are queried with their intron [start + 1, end - 1); RI
+# junctions with their single boundary exon base.
+awk 'BEGIN { OFS = "\t" } $3 - $2 > 2 { print $1, $2 + 1, $3 - 1, $4, $5, $6 }' \
+  "$output_cds_filename" > "$tmp_dir/cds-introns.bed"
+awk '$3 - $2 == 1' "$output_cds_filename" > "$tmp_dir/cds-ri-bases.bed"
+
+# With -wa -wb, columns 1-6 are the query and columns 7-9 the domain
+# (chr, start, end). The overlap start/end are appended. With drop_within=1,
+# domains lying completely within the query (the intron) are dropped.
+append_overlap() {
+  awk -v drop_within="$1" 'BEGIN { OFS = "\t" } {
     a_start = $2; a_end = $3; b_start = $8; b_end = $9
-    if (b_start >= a_start && b_end <= a_end) next
+    if (drop_within && b_start >= a_start && b_end <= a_end) next
     overlap_start = (a_start > b_start) ? a_start : b_start
     overlap_end = (a_end < b_end) ? a_end : b_end
     print $0, overlap_start, overlap_end
-  }' > "$2"
+  }'
+}
+
+annotate_domains() {
+  {
+    # Normal junctions: domains crossing an intron boundary or spanning it.
+    bedtools intersect -a "$tmp_dir/cds-introns.bed" -b "$1" -wa -wb |
+      append_overlap 1
+    # RI junctions: any domain covering the boundary exon base.
+    bedtools intersect -a "$tmp_dir/cds-ri-bases.bed" -b "$1" -wa -wb |
+      append_overlap 0
+  } > "$2"
 }
 
 annotate_domains ../../data/unipLocExtra.hg38.col.txt "$output_cds_ec_filename"
