@@ -91,7 +91,10 @@ recur_tej_file <- file.path(results_dir,
 
 # Wrangle data
 recur_tej_df <- read_tsv(recur_tej_file)
-tej_genes <- unique(recur_tej_df$gene_symbol)
+# Individual genes of the recurrent TEJs; rMATS joins the symbols of
+# overlapping genes with "," (e.g. "DISC1,TSNAX-DISC1")
+tej_genes <- unique(str_trim(unlist(strsplit(na.omit(recur_tej_df$gene_symbol),
+                                             ",", fixed = TRUE))))
 
 # Load read counts
 gtex_read_cts <- read_tsv(gtex_read_file) %>%
@@ -167,9 +170,13 @@ for (cohort in names(cohort_list)){
   for (event in names(file_list)){
     
     print(glue::glue("loading {cohort} {event} rmats..."))
-    # filter for recurrent TEJ genes and cohort samples while reading
+    # filter for recurrent TEJ genes and cohort samples while reading. This
+    # only limits what is loaded; TEJs are matched by junction below. Every
+    # multi-gene row is kept, because its symbol string can list the TEJ's
+    # genes in any order or together with other genes.
     rmats <- open_dataset(file_list[[event]]) %>%
-      dplyr::filter(geneSymbol %in% tej_genes,
+      dplyr::filter(geneSymbol %in% tej_genes |
+                      grepl(",", geneSymbol, fixed = TRUE),
                     sample_id %in% cohort_ids) %>%
       dplyr::collect() %>%
       as.data.table()

@@ -19,7 +19,7 @@ bash run_module.sh
 ## Folder content
 * `run_module.sh` shell script to run analysis
 * `01-summary.Rmd`: Identify primary & recurrent TEJs in PBTA, and generate summary plots 
-* `02-splice-site-annotation.Rmd`: Annotate all TEJs to transcript isoforms, exons, and introns when annotation exists
+* `02-splice-site-annotation.Rmd`: Annotate all TEJs to transcript isoforms, exons, and introns when annotation exists. For TEJs rMATS assigns to several comma-separated genes, the annotation uses the gene with the highest mean TPM across the PBTA samples in which the TEJ is detected; the output `gene_symbol` is that gene and `gene_symbol_all` keeps the original rMATS symbols
 * `03-create-recurrent-tej-cpm-matrix.R`: create PBTA TEJ CPM matrix
 * `04-create-control-tej-cpm-matrix.R`: create control cohort TEJ CPM matrix, using control samples defined in `../00-create-cohort-histologies/results/control-cohort-histologies.tsv`. Reads the cohort-filtered control rMATS parquet files written by `01-ctrl-rmats-processing` (`results/ctrl-cohort-filtered-rmats/`), so module 01 must be run first
 * `05-tej-functional-summary.Rmd`: assess number of TEJs associated with protein pfam and extracellular domains. 

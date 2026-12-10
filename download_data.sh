@@ -26,13 +26,21 @@ do
 done
 
 
-GENCODE39="https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_39/gencode.v39.primary_assembly.annotation.gtf.gz"
+# GENCODE v50 is the current annotation. v39 is also kept: TEJ gene symbols
+# come from v39-based rMATS output and are translated to v50 names through it.
+GENCODE_GTFS=(
+  "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_50/gencode.v50.primary_assembly.annotation.gtf.gz"
+  "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_39/gencode.v39.primary_assembly.annotation.gtf.gz"
+)
 cd data
-if [ ! -e ${GENCODE39##*/} ]
-then
-  echo "Downloading ${GENCODE39##*/}"
-  curl -k -O $GENCODE39
-fi
+for gtf in "${GENCODE_GTFS[@]}"
+do
+  if [ ! -e ${gtf##*/} ]
+  then
+    echo "Downloading ${gtf##*/}"
+    curl -k -O $gtf
+  fi
+done
 
 REFERENCE="https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_27/GRCh38.primary_assembly.genome.fa.gz"
 if [ ! -e ${REFERENCE##*/} ]

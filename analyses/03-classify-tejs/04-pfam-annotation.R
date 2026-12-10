@@ -41,16 +41,25 @@ bioMartDataPfam <- readRDS(system.file("extdata", "pfamDataBioMart.RDS", package
                 pfam_name = NAME,
                 pfam_description = DESC)
 
-# extract relevant columns from merged res and left join with pfam df by gene symbol
+# extract relevant columns from merged res and left join with pfam df by gene
+# symbol. rMATS assigns a junction to every gene whose annotation overlaps it,
+# joining their symbols with "," (e.g. "DISC1,TSNAX-DISC1"); each candidate
+# gene is joined to its own Pfam domains, and pfam_gene_symbol records the
+# gene a domain came from.
 enr_jc_pfam_df <- enr_jc_df %>%
-  dplyr::select(junction, gene_symbol, 
+  dplyr::select(junction, gene_symbol,
                 up_jc_start, up_jc_end,
                 down_jc_start, down_jc_end) %>%
   distinct() %>%
+  dplyr::mutate(pfam_gene_symbol = strsplit(gene_symbol, ",", fixed = TRUE)) %>%
+  unnest(pfam_gene_symbol) %>%
+  dplyr::mutate(pfam_gene_symbol = str_trim(pfam_gene_symbol)) %>%
+  distinct() %>%
   left_join(bioMartDataPfam %>%
-              dplyr::select(gene_symbol, pfam_id,
+              dplyr::select(pfam_gene_symbol = gene_symbol, pfam_id,
                             pfam_name, pfam_description,
-                            domain_start, domain_end), by = "gene_symbol")
+                            domain_start, domain_end),
+            by = "pfam_gene_symbol", relationship = "many-to-many")
 
 # calculate junction overlap with domains
 enr_jc_pfam_df <- enr_jc_pfam_df %>%

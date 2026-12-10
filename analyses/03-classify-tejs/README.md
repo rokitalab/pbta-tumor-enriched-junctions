@@ -32,11 +32,10 @@ Sample-level calls from this comparison are labeled `criteria` = `enriched expr 
 
 ### 2. Junctions absent from the reference matrices
 
-Junctions that are not found in any reference matrix are also classified as tumor-enriched (`criteria` = `No ctrl expr, novel SS usage`) when all of the following hold:
+Junctions that are not found in any reference matrix are also classified as tumor-enriched (`criteria` = `No ctrl expr`) when all of the following hold:
 
 - the junction is not a zero-length retained-intron junction (identical upstream and downstream boundary coordinates);
-- its boundary is not shared with any junction present in the reference matrices;
-- it uses at least one unannotated splice site, compared with GENCODE v39 exon boundaries (upstream boundary matched to exon ends, downstream boundary to exon starts); and
+- its boundary is not shared with any junction present in the reference matrices; and
 - it occurs in fewer than 25% of the PBTA samples surveyed.
 
 Before this classification, these candidates are cross-checked against the control STAR junction file (`SJ.merged.control-cohort.tsv.gz`) and excluded when chromosome and intron coordinates match exactly: the STAR intron start is the upstream exon boundary plus one, and the intron end is the downstream exon boundary minus one (see `util/other-functions.R`).
@@ -56,9 +55,10 @@ The oncofetal call is made per junction using Evo-Devo only, so every sample car
 
 ### 4. Domain annotation and expression filtering
 
-- `03-uniprot-domain-annotation.sh` restricts junctions to protein-coding CDS (GENCODE v39) and annotates overlap with UniProt extracellular, transmembrane and cytoplasmic topological domains. Domains lying completely within the junction interval are excluded.
-- `04-pfam-annotation.R` annotates junctions to Pfam domains (`annoFuseData`) by gene symbol and classifies the overlap as domain completely in junction interval, junction interval completely in domain, or partial overlap.
-- `05-domain-expression-filtering.R` merges the annotations, adds `in_cds`, retains junctions in samples where the gene's TPM is >= 10 (`gene_tpm`), and defines `consequence` (`EC domain alteration`, `Other functional`, both, or `Unknown`) from the UniProt and Pfam annotations.
+- `03-uniprot-domain-annotation.sh` restricts junctions to coding regions: a junction is retained when either of its splice-site exon bases (the last base of the upstream exon or the first base of the downstream exon) lies within a protein-coding-transcript CDS on the same strand (GENCODE v50). For a retained-intron (RI) junction, the two splice-site bases are the same base: the exon base at the retained-intron boundary. It then annotates coding junctions with UniProt extracellular, transmembrane and cytoplasmic topological domains: a normal junction by overlap of its intron, excluding domains lying completely within the intron; an RI junction by any domain covering its boundary exon base.
+- The junction BED written by `02-classify-oncofetal-junctions.R` holds one row per junction, spanning the last upstream exon base to the first downstream exon base (0-based, half-open `[up_jc_end - 1, down_jc_start)`). RI junctions (`up_jc_end == down_jc_start`) are the single boundary exon base.
+- `04-pfam-annotation.R` annotates junctions to Pfam domains (`annoFuseData`) by gene symbol (for junctions rMATS assigns to several comma-separated genes, the domains of every candidate gene are considered; `pfam_gene_symbol` records the gene a domain came from) and classifies the overlap as domain completely in junction interval, junction interval completely in domain, or partial overlap.
+- `05-domain-expression-filtering.R` merges the annotations, adds `in_cds`, retains junctions in samples where the gene's TPM is >= 10 (`gene_tpm`; for junctions rMATS assigns to several comma-separated genes, the highest TPM among them, so the junction is kept when any of its genes passes), and defines `consequence` (`EC domain alteration`, `Other functional`, both, or `Unknown`) from the UniProt and Pfam annotations.
 
 ## Folder content
 * `run_module.sh` shell script to run analysis
@@ -83,7 +83,7 @@ From other modules (`analyses/`):
 
 From `data/` (see `download_data.sh`):
 * `SJ.merged.control-cohort.tsv.gz` normal brain STAR junction counts, used to exclude junctions observed in controls.
-* `gencode.v39.primary_assembly.annotation.gtf.gz` GENCODE v39 annotation.
+* `gencode.v50.primary_assembly.annotation.gtf.gz` GENCODE v50 annotation, used by `03-uniprot-domain-annotation.sh` to restrict junctions to protein-coding CDS.
 * `unipLocExtra.hg38.col.txt`, `unipLocTransMemb.hg38.col.txt`, `unipLocCytopl.hg38.col.txt` UniProt topological domain coordinates.
 * `pbta_gene-expression-rsem-tpm-collapsed.rds` PBTA gene expression (TPM).
 
