@@ -454,6 +454,331 @@ summarize_junctions_in_chunks <- function(junction_df,
 
 }
 
+# ---- STAR junction fill ----------------------------------------------------
+#
+# rMATS only reports a junction for a sample when it detects the splice event
+# the junction belongs to, so per-sample junction counts are missing for many
+# junction/sample pairs. These functions fill those gaps from STAR
+# SJ.out.tab junction counts (`unique_reads`), normalized against the same
+# rMATS input read counts and multiplied by a per-sample STAR-to-rMATS scale
+# factor (see `estimate_star_scale_factors()`), so each sample in a STAR-filled
+# set contributes a value to every junction's mean and SD. A junction absent from a sample's STAR
+# output had no reads in that sample and is filled with 0.
+#
+# Only true splice junctions can be filled. Intron retention inclusion
+# junctions (exon-intron, e.g. "chr:a-b_b-c") are not recorded by STAR and
+# keep rMATS values only.
+
+# Map junction IDs ("chr:a-b_c-d", 1-based exon coordinates) to STAR intron
+# coordinates: the intron starts one base after the upstream exon end and ends
+# one base before the downstream exon start. Non-splice junctions (intron
+# shorter than 1 bp) get NA coordinates.
+junction_to_intron <- function(junctions){
+
+  up_end <- as.integer(sub("^[^:]+:[0-9]+-([0-9]+)_.*$", "\\1", junctions))
+  down_start <- as.integer(sub("^.*_([0-9]+)-[0-9]+$", "\\1", junctions))
+  is_splice <- !is.na(up_end) & !is.na(down_start) & down_start - up_end >= 2L
+
+  data.table(chr = sub(":.*", "", junctions),
+             intron_start = fifelse(is_splice, up_end + 1L, NA_integer_),
+             intron_end = fifelse(is_splice, down_start - 1L, NA_integer_))
+
+}
+
+# Load STAR junction counts for the requested samples from the merged control
+# SJ file, streaming it through awk so only those samples' rows reach R.
+# Stops if any requested sample is absent from the file.
+load_star_junctions <- function(sj_file, sample_ids){
+
+  if (!file.exists(sj_file)) {
+    stop(glue::glue("STAR junction file does not exist: {sj_file}"))
+  }
+
+  header <- names(fread(cmd = glue::glue("zcat {shQuote(sj_file)} | head -n 1")))
+  required <- c("sample_id", "chr", "intron_start", "intron_end",
+                "annotated", "unique_reads")
+  if (!all(required %in% header)) {
+    stop("STAR junction file must contain columns: ",
+         paste(required, collapse = ", "))
+  }
+  col_idx <- match(required, header)
+
+  ids_file <- tempfile("star-sample-ids-", fileext = ".txt")
+  on.exit(unlink(ids_file), add = TRUE)
+  writeLines(unique(sample_ids), ids_file)
+
+  awk_program <- paste0(
+    "NR==FNR { wanted[$1]=1; next } ",
+    "FNR==1 || ($", col_idx[1], " in wanted) { print ",
+    paste0("$", col_idx, collapse = ", "), " }"
+  )
+  cmd <- paste("zcat", shQuote(sj_file), "|",
+               "awk -F'\\t' -v OFS='\\t'", shQuote(awk_program),
+               shQuote(ids_file), "-")
+
+  star_df <- fread(cmd = cmd,
+                   colClasses = list(character = c("sample_id", "chr"),
+                                     integer = c("intron_start", "intron_end",
+                                                 "annotated", "unique_reads")))
+
+  missing_ids <- setdiff(unique(sample_ids), unique(star_df$sample_id))
+  if (length(missing_ids) > 0) {
+    stop(glue::glue("{length(missing_ids)} sample(s) missing from the STAR ",
+                    "junction file, e.g. {paste(head(missing_ids, 5), collapse = ', ')}"))
+  }
+
+  star_df
+
+}
+
+# Index STAR counts by the junctions in `junction_levels` (integer junction
+# codes are positions in `junction_levels`). Introns are recoded as integers;
+# each junction code maps to one intron code (NA for non-splice junctions),
+# and STAR rows are keyed by intron code so each chunk looks up only its
+# introns.
+prepare_star_fill <- function(star_df, junction_levels){
+
+  jc_coords <- junction_to_intron(junction_levels)
+
+  intron_keys <- unique(jc_coords[!is.na(intron_start)])
+  intron_keys[, intron_id := .I]
+
+  jc_intron <- intron_keys[jc_coords, on = .(chr, intron_start, intron_end),
+                           x.intron_id]
+
+  star_idx <- star_df[intron_keys, on = .(chr, intron_start, intron_end),
+                      nomatch = 0L,
+                      .(intron_id = i.intron_id, sample_id,
+                        star_count = unique_reads, annotated)]
+  setkey(star_idx, intron_id, sample_id)
+
+  # intron annotation status from STAR (1 = annotated in any sample)
+  intron_annot <- star_idx[, .(annotated = max(annotated)), keyby = intron_id]
+
+  list(jc_intron = jc_intron, star = star_idx, intron_annot = intron_annot)
+
+}
+
+# Collect per-sample log(rMATS / STAR) junction count ratios for one junction
+# chunk, over splice junctions where both rMATS and STAR report at least
+# `min_reads` reads for the sample (low counts are too discrete to give a
+# stable ratio). Both CPMs share the rMATS input read count denominator, so the
+# CPM ratio equals the read count ratio. Returns data.table(sample_id, log_ratio).
+star_scale_chunk_ratios <- function(chunk_cpm, sample_ids, star_fill, min_reads = 5L){
+
+  set_cpm <- chunk_cpm[sample_id %chin% sample_ids & junction_count >= min_reads,
+                       .(junction, sample_id, junction_count)]
+  set_cpm[, intron_id := star_fill$jc_intron[junction]]
+  set_cpm <- set_cpm[!is.na(intron_id)]
+
+  star_chunk <- star_fill$star[.(unique(set_cpm$intron_id)), nomatch = 0L]
+  set_cpm[star_chunk, on = .(intron_id, sample_id), star_count := i.star_count]
+
+  set_cpm[!is.na(star_count) & star_count >= min_reads,
+          .(sample_id, log_ratio = log(junction_count / star_count))]
+
+}
+
+# Per-sample factors that put STAR junction CPMs on the rMATS scale: the
+# median rMATS / STAR count ratio over junctions both sources detect (with at
+# least `min_reads` reads each) in that sample, as in DESeq2 median-of-ratios.
+# STAR and rMATS count reads differently (e.g. rMATS read-length and
+# soft-clipping filters), and the size of that difference varies by cohort and
+# sample, so STAR-filled values are multiplied by these factors.
+# Samples with fewer than `min_junctions` such junctions take the median factor
+# of the samples that have enough (`star_scale_source` = "set median").
+# Returns data.table(sample_id, star_scale, n_scale_junctions, star_scale_source).
+estimate_star_scale_factors <- function(ratio_list, sample_ids, min_junctions = 1000L){
+
+  ratios <- rbindlist(ratio_list)
+  scale_df <- ratios[, .(star_scale = exp(median(log_ratio)),
+                         n_scale_junctions = .N),
+                     keyby = sample_id]
+  scale_df <- scale_df[data.table(sample_id = sample_ids), on = "sample_id"]
+  scale_df[is.na(n_scale_junctions), n_scale_junctions := 0L]
+  scale_df[, star_scale_source := fifelse(n_scale_junctions >= min_junctions,
+                                          "sample", "set median")]
+
+  # samples too shallow for a stable estimate take the median factor of the
+  # samples that have one
+  if (all(scale_df$star_scale_source == "set median")) {
+    stop(glue::glue("No sample has {min_junctions} or more junctions to estimate a ",
+                    "STAR scale factor."))
+  }
+  low_ids <- scale_df[star_scale_source == "set median", sample_id]
+  if (length(low_ids) > 0) {
+    set_median <- median(scale_df[star_scale_source == "sample", star_scale])
+    scale_df[star_scale_source == "set median", star_scale := set_median]
+    warning(glue::glue("{length(low_ids)} sample(s) have fewer than {min_junctions} ",
+                       "junctions to estimate a STAR scale factor and use the median ",
+                       "factor ({signif(set_median, 3)}): ",
+                       "{paste(low_ids, collapse = ', ')}"), call. = FALSE)
+  }
+
+  setkey(scale_df, sample_id)
+  scale_df
+
+}
+
+# Fill one junction chunk's per-sample CPMs for one sample set. Splice
+# junctions with at least one rMATS record among the set's samples are
+# expanded to every set sample. Each value comes from rMATS when rMATS reported
+# the junction for that sample (including a reported 0), otherwise from STAR
+# unique reads scaled by the sample's STAR scale factor (`star_scale`, from
+# `estimate_star_scale_factors()`), otherwise 0. Non-splice junctions keep
+# their rMATS records.
+# Returns list(cpm = filled per-sample CPM table with `cpm_source`,
+#              grid = splice junction x sample table with both sources, for
+#                     diagnostics).
+fill_junction_cpm_from_star <- function(chunk_cpm, sample_ids, star_fill, read_cts,
+                                        star_scale){
+
+  set_cpm <- chunk_cpm[sample_id %chin% sample_ids]
+  set_jcs <- unique(set_cpm$junction)
+  splice_jcs <- set_jcs[!is.na(star_fill$jc_intron[set_jcs])]
+
+  grid <- CJ(junction = splice_jcs, sample_id = sample_ids)
+  grid[, intron_id := star_fill$jc_intron[junction]]
+  grid[set_cpm, on = .(junction, sample_id), rmats_cpm := i.junction_cpm]
+
+  star_chunk <- star_fill$star[.(unique(grid$intron_id)), nomatch = 0L]
+  grid[star_chunk, on = .(intron_id, sample_id), star_count := i.star_count]
+  grid[read_cts, on = "sample_id", used_read_count := i.used_read_count]
+  grid[star_scale, on = "sample_id", star_scale := i.star_scale]
+  grid[, star_cpm := fcoalesce(star_count, 0L) / used_read_count * 1000000 * star_scale]
+  grid[, cpm_source := fifelse(!is.na(rmats_cpm), "rmats",
+                               fifelse(!is.na(star_count) & star_count > 0L,
+                                       "star", "star_zero"))]
+  grid[, junction_cpm := fcoalesce(rmats_cpm, star_cpm)]
+
+  nonsplice_cpm <- set_cpm[!junction %in% splice_jcs,
+                           .(junction, sample_id, junction_cpm,
+                             cpm_source = "rmats")]
+
+  list(cpm = rbind(grid[, .(junction, sample_id, junction_cpm, cpm_source)],
+                   nonsplice_cpm),
+       grid = grid)
+
+}
+
+# Diagnostics comparing STAR and rMATS for one filled chunk (see
+# `summarize_star_fill_diagnostics()` for the combined outputs):
+# - junction: per junction, paired log2(CPM + 1) STAR - rMATS differences over
+#   samples with an rMATS value, and STAR CPMs used to fill the other samples
+# - sample: per sample, sums of the paired differences (combined across chunks)
+# - source: cell counts by summary group and value source
+star_fill_chunk_diagnostics <- function(grid, filled_cpm, groups){
+
+  grid[, `:=`(has_rmats = !is.na(rmats_cpm),
+              log2_rmats = log2(rmats_cpm + 1),
+              log2_star = log2(star_cpm + 1))]
+  grid[, `:=`(diff = log2_star - log2_rmats,
+              rmats_pos = as.integer(rmats_cpm > 0),
+              star_pos = as.integer(star_cpm > 0))]
+
+  paired <- grid[has_rmats == TRUE]
+  paired[, `:=`(rmats0_star_pos = as.integer(rmats_pos == 0L & star_pos == 1L),
+                rmats_pos_star0 = as.integer(rmats_pos == 1L & star_pos == 0L),
+                both_pos = as.integer(rmats_pos == 1L & star_pos == 1L),
+                diff2 = diff^2)]
+  # CPMs where both sources detect the junction, for a per-sample scale ratio
+  paired[, `:=`(rmats_cpm_both = rmats_cpm * both_pos,
+                star_cpm_both = star_cpm * both_pos)]
+
+  jc_paired <- paired[, .(n_paired = .N,
+                          n_rmats_pos = sum(rmats_pos),
+                          n_star_pos = sum(star_pos),
+                          n_rmats0_star_pos = sum(rmats0_star_pos),
+                          n_rmats_pos_star0 = sum(rmats_pos_star0),
+                          mean_log2_rmats = mean(log2_rmats),
+                          mean_log2_star_paired = mean(log2_star),
+                          mean_diff = mean(diff),
+                          sd_diff = sd(diff)),
+                      by = .(junction, intron_id)]
+
+  filled <- grid[has_rmats == FALSE]
+  jc_filled <- filled[, .(n_filled = .N,
+                          n_filled_pos = sum(star_pos),
+                          mean_log2_star_filled = mean(log2_star)),
+                      by = junction]
+
+  jc_diag <- merge(jc_paired, jc_filled, by = "junction", all = TRUE)
+
+  sample_diag <- paired[, .(n_paired = .N,
+                            sum_diff = sum(diff),
+                            sum_diff2 = sum(diff2),
+                            n_rmats0_star_pos = sum(rmats0_star_pos),
+                            n_rmats_pos_star0 = sum(rmats_pos_star0),
+                            n_both_pos = sum(both_pos),
+                            sum_rmats_cpm_both = sum(rmats_cpm_both),
+                            sum_star_cpm_both = sum(star_cpm_both)),
+                        by = sample_id]
+
+  source_diag <- filled_cpm[groups, on = "sample_id", nomatch = 0L,
+                            allow.cartesian = TRUE][
+                              , .N, by = .(summary_group, cpm_source)]
+
+  grid[, c("has_rmats", "log2_rmats", "log2_star", "diff",
+           "rmats_pos", "star_pos") := NULL]
+
+  list(junction = jc_diag, sample = sample_diag, source = source_diag)
+
+}
+
+# Combine per-chunk STAR fill diagnostics into final tables.
+summarize_star_fill_diagnostics <- function(diag_list, junction_levels, star_fill,
+                                            star_scale = NULL){
+
+  jc_diag <- rbindlist(lapply(diag_list, `[[`, "junction"), use.names = TRUE)
+  # junctions with no paired samples have no intron_id from the paired table
+  jc_diag[is.na(intron_id), intron_id := star_fill$jc_intron[junction]]
+  jc_diag[star_fill$intron_annot, on = "intron_id", star_annotated := i.annotated]
+  jc_diag[, junction := junction_levels[junction]]
+  jc_diag[, intron_id := NULL]
+  setcolorder(jc_diag, c("junction", "star_annotated"))
+
+  sample_diag <- rbindlist(lapply(diag_list, `[[`, "sample"))[
+    , lapply(.SD, sum), by = sample_id]
+  sample_diag[, `:=`(mean_diff = sum_diff / n_paired,
+                     sd_diff = sqrt((sum_diff2 - sum_diff^2 / n_paired) / (n_paired - 1)))]
+  # scaled STAR / rMATS total CPM over junctions both sources detect in the sample
+  sample_diag[, star_rmats_ratio_both := sum_star_cpm_both / sum_rmats_cpm_both]
+  sample_diag[, c("sum_diff", "sum_diff2", "sum_rmats_cpm_both", "sum_star_cpm_both") := NULL]
+  if (!is.null(star_scale)) {
+    sample_diag[star_scale, on = "sample_id",
+                `:=`(star_scale = i.star_scale, n_scale_junctions = i.n_scale_junctions,
+                     star_scale_source = i.star_scale_source)]
+  }
+
+  source_diag <- rbindlist(lapply(diag_list, `[[`, "source"))[
+    , .(n_cells = sum(N)), by = .(summary_group, cpm_source)]
+  source_diag[, fraction := n_cells / sum(n_cells), by = summary_group]
+  setorder(source_diag, summary_group, cpm_source)
+
+  list(junction = jc_diag, sample = sample_diag, source = source_diag)
+
+}
+
+# Write STAR fill diagnostics for one sample set to
+# `{out_dir}/{prefix}-star-fill-{junction,sample,source}-summary.*`
+write_star_fill_diagnostics <- function(diag, prefix, out_dir){
+
+  # nothing to write when the STAR CPM fill is off (CTRL_CPM_STAR_FILL=FALSE)
+  if (is.null(diag)) return(invisible(NULL))
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+  arrow::write_parquet(diag$junction,
+                       file.path(out_dir, glue::glue("{prefix}-star-fill-junction-summary.parquet")),
+                       compression = "zstd")
+  fwrite(diag$sample,
+         file.path(out_dir, glue::glue("{prefix}-star-fill-sample-summary.tsv")),
+         sep = "\t")
+  fwrite(diag$source,
+         file.path(out_dir, glue::glue("{prefix}-star-fill-source-summary.tsv")),
+         sep = "\t")
+
+}
+
 # Generate junction CPM matrices for several sample sets from one merged
 # long-form junction table containing all sets' samples. Junctions are
 # processed in chunks to limit memory; within each chunk, duplicate records are
@@ -462,16 +787,23 @@ summarize_junctions_in_chunks <- function(junction_df,
 # samples). Every record for a given junction falls in the same chunk, so
 # duplicate sample/junction records are still collapsed correctly.
 # `sample_sets` is a named list; each element is a list with `hist`,
-# `group_col`, and optionally `summary_fun` (default "mean").
-# Returns a named list (by sample set) of list(ct, sd).
+# `group_col`, and optionally `summary_fun` (default "mean") and `star_fill`
+# (default FALSE). For sets with `star_fill = TRUE`, missing rMATS junction
+# values are filled from `star_df` (see `fill_junction_cpm_from_star()`),
+# after a first pass over all junctions estimates per-sample STAR scale factors,
+# and STAR fill diagnostics are returned.
+# Returns a named list (by sample set) of list(ct, sd, diag); `diag` is NULL
+# for sets that are not STAR-filled.
 summarize_junction_sets_in_chunks <- function(junction_df,
                                               read_cts,
                                               sample_sets,
                                               id_col = "Kids_First_Biospecimen_ID",
-                                              junction_chunk_size = 1e5){
-  
+                                              junction_chunk_size = 1e5,
+                                              star_df = NULL){
+
   junction_df <- as.data.table(junction_df)
-  
+  read_cts <- as.data.table(read_cts)[, .(sample_id, used_read_count)]
+
   # Recode junction strings as integers for sorting, grouping and joining:
   # radix-sorting and grouping millions of integers is far cheaper than doing
   # the same on character vectors. Levels are sorted lexicographically so the
@@ -479,22 +811,76 @@ summarize_junction_sets_in_chunks <- function(junction_df,
   junction_levels <- sort(unique(junction_df$junction), method = "radix")
   junction_df[, junction := chmatch(junction, junction_levels)]
   setkey(junction_df, junction)
-  
+
+  is_star_set <- vapply(sample_sets, function(x) isTRUE(x$star_fill), logical(1))
+  star_fill <- NULL
+  set_sample_ids <- list()
+  set_groups <- list()
+
+  if (any(is_star_set)) {
+    if (is.null(star_df)) stop("`star_df` is required for sample sets with `star_fill = TRUE`.")
+    print("Indexing STAR junction counts...")
+    star_fill <- prepare_star_fill(star_df, junction_levels)
+    for (set in names(sample_sets)[is_star_set]) {
+      groups <- as.data.table(sample_sets[[set]]$hist)[, c(id_col, sample_sets[[set]]$group_col), with = FALSE]
+      setnames(groups, c("sample_id", "summary_group"))
+      set_groups[[set]] <- groups
+      set_sample_ids[[set]] <- unique(groups$sample_id)
+      missing_reads <- setdiff(set_sample_ids[[set]], read_cts$sample_id)
+      if (length(missing_reads) > 0) {
+        stop(glue::glue("{length(missing_reads)} '{set}' sample(s) have no rMATS input read count."))
+      }
+    }
+  }
+
   junction_ids <- seq_along(junction_levels)
   chunk_starts <- seq.int(1L, length(junction_ids), by = junction_chunk_size)
-  
+  chunk_junction_ids <- function(i) {
+    junction_ids[chunk_starts[[i]]:min(chunk_starts[[i]] + junction_chunk_size - 1L,
+                                       length(junction_ids))]
+  }
+
+  # First pass: per-sample STAR scale factors from all junctions, so every
+  # chunk is filled with the same factors
+  star_scale <- NULL
+  if (any(is_star_set)) {
+    print("Estimating per-sample STAR scale factors...")
+    star_ids <- unique(unlist(set_sample_ids))
+    ratio_list <- lapply(seq_along(chunk_starts), function(i) {
+      chunk_df <- junction_df[.(chunk_junction_ids(i)), nomatch = 0L][sample_id %chin% star_ids]
+      star_scale_chunk_ratios(compute_junction_cpm(chunk_df, read_cts),
+                              sample_ids = star_ids, star_fill = star_fill)
+    })
+    star_scale <- estimate_star_scale_factors(ratio_list, star_ids)
+    rm(ratio_list)
+  }
+
   mat_lists <- lapply(sample_sets, function(x) list(ct = vector("list", length(chunk_starts)),
-                                                     sd = vector("list", length(chunk_starts))))
-  
+                                                     sd = vector("list", length(chunk_starts)),
+                                                     diag = vector("list", length(chunk_starts))))
+
   for (i in seq_along(chunk_starts)) {
-    
-    end <- min(chunk_starts[[i]] + junction_chunk_size - 1L, length(junction_ids))
-    chunk_ids <- junction_ids[chunk_starts[[i]]:end]
-    
-    chunk_cpm <- compute_junction_cpm(junction_df[.(chunk_ids), nomatch = 0L], read_cts)
-    
+
+    chunk_cpm <- compute_junction_cpm(junction_df[.(chunk_junction_ids(i)), nomatch = 0L],
+                                      read_cts)
+
     for (set in names(sample_sets)) {
-      mats <- summarize_junction_cpm(chunk_cpm,
+
+      set_cpm <- chunk_cpm
+      if (is_star_set[[set]]) {
+        filled <- fill_junction_cpm_from_star(chunk_cpm,
+                                              sample_ids = set_sample_ids[[set]],
+                                              star_fill = star_fill,
+                                              read_cts = read_cts,
+                                              star_scale = star_scale)
+        set_cpm <- filled$cpm
+        mat_lists[[set]]$diag[[i]] <- star_fill_chunk_diagnostics(filled$grid,
+                                                                  filled$cpm,
+                                                                  set_groups[[set]])
+        rm(filled)
+      }
+
+      mats <- summarize_junction_cpm(set_cpm,
                                      hist = sample_sets[[set]]$hist,
                                      group_col = sample_sets[[set]]$group_col,
                                      id_col = id_col,
@@ -502,9 +888,9 @@ summarize_junction_sets_in_chunks <- function(junction_df,
       mat_lists[[set]]$ct[[i]] <- mats$ct
       mat_lists[[set]]$sd[[i]] <- mats$sd
     }
-    
+
   }
-  
+
   # groups with no data in a chunk are absent from that chunk's matrix, so
   # fill missing columns with NA and restore a consistent column order
   bind_chunks <- function(mat_list) {
@@ -514,9 +900,15 @@ summarize_junction_sets_in_chunks <- function(junction_df,
     setcolorder(mat, c("junction", sort(setdiff(names(mat), "junction"), method = "radix")))
     mat
   }
-  
-  lapply(mat_lists, function(x) list(ct = bind_chunks(x$ct), sd = bind_chunks(x$sd)))
-  
+
+  lapply(setNames(names(mat_lists), names(mat_lists)), function(set) {
+    x <- mat_lists[[set]]
+    list(ct = bind_chunks(x$ct),
+         sd = bind_chunks(x$sd),
+         diag = if (is_star_set[[set]]) summarize_star_fill_diagnostics(x$diag, junction_levels,
+                                                                        star_fill, star_scale) else NULL)
+  })
+
 }
 
 # generate aggregated normalized junction cpm matrices
@@ -545,6 +937,26 @@ generate_junction_sd_mat <- function(junction_df,
 
 }
 
+# Splice event IDs from a table of unique events (event coordinate columns
+# already integer): "chr:<alt exon>_<exon>_<exon>_strand".
+make_splice_ids <- function(events, event_type){
+
+  with(events, switch(
+    event_type,
+    "SE" = paste0(chr, ":", exonStart_0base, "-", exonEnd, "_",
+                  upstreamES, "-", upstreamEE, "_",
+                  downstreamES, "-", downstreamEE, "_", strand),
+    "RI" = paste0(chr, ":", riExonStart_0base, "-", riExonEnd, "_",
+                  upstreamES, "-", upstreamEE, "_",
+                  downstreamES, "-", downstreamEE, "_", strand),
+    "A3SS" = ,
+    "A5SS" = paste0(chr, ":", longExonStart_0base, "-", longExonEnd, "_",
+                    shortES, "-", shortEE, "_",
+                    flankingES, "-", flankingEE, "_", strand)
+  ))
+
+}
+
 # Build a long-form PSI table (sample_id, splice_id, psi) from rMATS results.
 # splice_id strings are built once per unique event and joined back onto the
 # sample rows, rather than pasted for every sample x event row.
@@ -568,25 +980,7 @@ create_psi_df <- function(df, event_type){
   coord_cols <- setdiff(key_cols, c("chr", "strand"))
   events[, (coord_cols) := lapply(.SD, as.integer), .SDcols = coord_cols]
   
-  if (event_type == "SE"){
-    
-    events[, splice_id := paste0(chr, ":", exonStart_0base, "-", exonEnd, "_",
-                                 upstreamES, "-", upstreamEE, "_",
-                                 downstreamES, "-", downstreamEE, "_", strand)]
-    
-  } else if (event_type == "RI"){
-    
-    events[, splice_id := paste0(chr, ":", riExonStart_0base, "-", riExonEnd, "_",
-                                 upstreamES, "-", upstreamEE, "_",
-                                 downstreamES, "-", downstreamEE, "_", strand)]
-    
-  } else if (event_type %in% c("A3SS", "A5SS")){
-    
-    events[, splice_id := paste0(chr, ":", longExonStart_0base, "-", longExonEnd, "_",
-                                 shortES, "-", shortEE, "_",
-                                 flankingES, "-", flankingEE, "_", strand)]
-    
-  }
+  events[, splice_id := make_splice_ids(events, event_type)]
   
   # index splice IDs back onto sample rows
   splice_id_map <- character(max(event_idx, 0L))
@@ -644,4 +1038,264 @@ create_psi_matrix <- function(df,
                 summary_fun = aggregation_fun,
                 return_n_nonmissing = return_n_nonmissing)
 
+}
+
+# ---- STAR PSI fill ---------------------------------------------------------
+#
+# rMATS reports an event's PSI (IncLevel1) for a sample only when it reports
+# the event for that sample and the event has reads, so control PSI matrices
+# are summaries over a variable subset of each group's samples. These
+# functions calculate PSI from STAR SJ.out.tab unique junction reads for
+# sample x event cells without an rMATS PSI, as a junction-count PSI in which
+# every junction has the same effective length:
+#   SE:        PSI = ((inc1 + inc2) / 2) / ((inc1 + inc2) / 2 + skip)
+#   A3SS/A5SS: PSI = long / (long + short)
+# rMATS IncFormLen/SkipFormLen are not used: for A3SS/A5SS, rMATS IJC also
+# counts unspliced reads across the short exon's splice site, which STAR
+# junction files do not contain. A STAR PSI is used only when the event's
+# junctions have at least `min_reads` STAR reads (inclusion + skipping) in
+# the sample. Both kinds of missing cell are filled: samples with no rMATS
+# record for the event, and samples where rMATS reported the event without a
+# PSI (no reads counted). The two are kept apart in the diagnostics
+# ("star" and "star (rMATS record, no PSI)").
+# Retained-intron events are not filled (their inclusion reads are exon-intron
+# boundary reads, absent from STAR junction files).
+
+star_psi_event_types <- c("SE", "A3SS", "A5SS")
+
+# Unique events (with at least one record among `sample_ids`) and per-sample
+# rMATS values of a `load_rmats()` table (1-based starts). Returns
+# list(events = data.table(event, splice_id, inc1_jc, inc2_jc, skip_jc,
+#                          alt_len, n_inc_jc),
+#      rows = data.table(event, sample_id, psi, inc_ct, skip_ct)),
+# with junction IDs in the "chr:a-b_c-d" form used by the junction matrices
+# (upstream exon first by genomic position).
+star_psi_inputs <- function(df, event_type, sample_ids){
+
+  if (!event_type %in% star_psi_event_types) {
+    stop("STAR PSI is only calculated for SE, A3SS and A5SS events.")
+  }
+  df <- as.data.table(df)
+  key_cols <- c("chr", "strand", rmats_event_coord_cols[[event_type]])
+  coord_cols <- rmats_event_coord_cols[[event_type]]
+  count_cols <- rmats_count_cols[[event_type]]
+
+  in_set <- df$sample_id %chin% sample_ids
+  event_idx <- frankv(df, cols = key_cols, ties.method = "dense")
+  keep <- unique(event_idx[in_set])
+  first_row <- !duplicated(event_idx) & event_idx %in% keep
+  events <- df[first_row, key_cols, with = FALSE]
+  events[, (coord_cols) := lapply(.SD, as.integer), .SDcols = coord_cols]
+  events[, event := event_idx[first_row]]
+  events[, splice_id := make_splice_ids(events, event_type)]
+
+  if (event_type == "SE") {
+    events[, `:=`(
+      inc1_jc = paste0(chr, ":", upstreamES, "-", upstreamEE, "_", exonStart_0base, "-", exonEnd),
+      inc2_jc = paste0(chr, ":", exonStart_0base, "-", exonEnd, "_", downstreamES, "-", downstreamEE),
+      skip_jc = paste0(chr, ":", upstreamES, "-", upstreamEE, "_", downstreamES, "-", downstreamEE),
+      alt_len = exonEnd - exonStart_0base + 1L,
+      n_inc_jc = 2L
+    )]
+  } else {
+    flank <- paste0(events$flankingES, "-", events$flankingEE)
+    long <- paste0(events$longExonStart_0base, "-", events$longExonEnd)
+    short <- paste0(events$shortES, "-", events$shortEE)
+    flank_first <- events$flankingEE < events$longExonStart_0base
+    events[, `:=`(
+      inc1_jc = fifelse(flank_first, paste0(chr, ":", flank, "_", long),
+                        paste0(chr, ":", long, "_", flank)),
+      inc2_jc = NA_character_,
+      skip_jc = fifelse(flank_first, paste0(chr, ":", flank, "_", short),
+                        paste0(chr, ":", short, "_", flank)),
+      alt_len = (longExonEnd - longExonStart_0base) - (shortEE - shortES),
+      n_inc_jc = 1L
+    )]
+  }
+  events <- events[, .(event, splice_id, inc1_jc, inc2_jc, skip_jc, alt_len, n_inc_jc)]
+  setkey(events, event)
+
+  inc_ct <- df[[count_cols[1]]][in_set]
+  if (event_type == "SE") inc_ct <- inc_ct + df[[count_cols[2]]][in_set]
+  rows <- data.table(event = event_idx[in_set],
+                     sample_id = df$sample_id[in_set],
+                     psi = as.numeric(df$IncLevel1[in_set]),
+                     inc_ct = inc_ct,
+                     skip_ct = df[[count_cols[length(count_cols)]]][in_set])
+  setkey(rows, event)
+
+  list(events = events, rows = rows)
+
+}
+
+# Event x sample table for a subset of events (`event_ids`, codes from
+# `star_psi_inputs()`) and every sample in `sample_ids`, with rMATS PSI
+# (mean IncLevel1 over the sample's records; NA when rMATS has no record or
+# no PSI), rMATS per-junction counts, STAR junction reads and STAR PSI.
+# `star_fill` is `prepare_star_fill(star_df, junction_levels)`, where
+# `junction_levels` holds every junction ID in `inputs$events`.
+star_psi_grid <- function(inputs, event_ids, sample_ids, star_fill, junction_levels){
+
+  ev <- inputs$events[.(event_ids)]
+  grid <- CJ(event = ev$event, sample_id = sample_ids)
+
+  r <- inputs$rows[.(event_ids), nomatch = 0L][
+    , .(rmats_psi = mean(psi, na.rm = TRUE), rm_inc = max(inc_ct),
+        rm_skip = max(skip_ct)), by = .(event, sample_id)]
+  r[is.nan(rmats_psi), rmats_psi := NA_real_]
+  grid[r, on = .(event, sample_id),
+       `:=`(has_record = TRUE, rmats_psi = i.rmats_psi, rm_inc = i.rm_inc, rm_skip = i.rm_skip)]
+  grid[is.na(has_record), has_record := FALSE]
+
+  # intron codes of the event's junctions (NA for a junction that is not a
+  # splice junction or an absent second inclusion junction)
+  intron_of <- function(jc) star_fill$jc_intron[chmatch(jc, junction_levels)]
+  ev[, `:=`(i1 = intron_of(inc1_jc), i2 = intron_of(inc2_jc), isk = intron_of(skip_jc))]
+  grid[ev, on = "event", `:=`(splice_id = i.splice_id, alt_len = i.alt_len,
+                              n_inc_jc = i.n_inc_jc, i1 = i.i1, i2 = i.i2, isk = i.isk)]
+
+  star_chunk <- star_fill$star[.(unique(c(ev$i1, ev$i2, ev$isk))), nomatch = 0L]
+  for (x in c("i1", "i2", "isk")) {
+    col <- paste0("star_", x)
+    set(grid, j = col, value = 0L)
+    grid[star_chunk, on = setNames(c("intron_id", "sample_id"), c(x, "sample_id")),
+         (col) := i.star_count]
+  }
+  # STAR PSI needs every junction of the event to be a splice junction
+  ok <- grid[, !is.na(i1) & !is.na(isk) & (n_inc_jc == 1L | !is.na(i2))]
+  grid[, star_inc := star_i1 + star_i2]
+  grid[, star_reads := fifelse(ok, star_inc + star_isk, NA_integer_)]
+  grid[, star_psi := fifelse(ok & star_reads > 0L,
+                             (star_inc / n_inc_jc) / (star_inc / n_inc_jc + star_isk),
+                             NA_real_)]
+  grid[, c("i1", "i2", "isk", "star_i1", "star_i2") := NULL]
+  setnames(grid, "star_isk", "star_skip")
+  grid
+
+}
+
+# STAR PSI fill rows and diagnostics for one event type of one cohort. For
+# each event with an rMATS record among `sample_ids`, every sample without an
+# rMATS PSI (no record, or a record without reads) whose STAR reads for the
+# event are >= `min_reads` gets a STAR PSI.
+# Returns list(fill = data.table(sample_id, splice_id, psi) to append to the
+#              `create_psi_df()` table before `summarize_psi()`,
+#              event = per-event diagnostics, sample = per-sample cell sources).
+fill_psi_from_star <- function(df, event_type, sample_ids, star_df, min_reads = 8L,
+                               event_chunk_size = 5e4L){
+
+  inputs <- star_psi_inputs(df, event_type, sample_ids)
+  junction_levels <- unique(na.omit(c(inputs$events$inc1_jc, inputs$events$inc2_jc,
+                                      inputs$events$skip_jc)))
+  star_fill <- prepare_star_fill(star_df[sample_id %chin% sample_ids], junction_levels)
+
+  event_ids <- inputs$events$event
+  starts <- seq.int(1L, length(event_ids), by = event_chunk_size)
+  out <- lapply(starts, function(s) {
+    g <- star_psi_grid(inputs, event_ids[s:min(s + event_chunk_size - 1L, length(event_ids))],
+                       sample_ids, star_fill, junction_levels)
+    star_ok <- g[, !is.na(star_reads) & star_reads >= min_reads]
+    g[, source := fcase(!is.na(rmats_psi), "rmats",
+                        has_record & star_ok, "star (rMATS record, no PSI)",
+                        has_record, "missing (rMATS record, no PSI)",
+                        star_ok, "star",
+                        default = "missing (no rMATS record)")]
+    g[, star_filled := source %chin% c("star", "star (rMATS record, no PSI)")]
+    g[, paired := !is.na(rmats_psi) & !is.na(star_reads) & star_reads >= min_reads]
+    g[, d := star_psi - rmats_psi]
+    list(fill = g[star_filled == TRUE, .(sample_id, splice_id, psi = star_psi)],
+         event = g[, .(n_rmats_psi = sum(!is.na(rmats_psi)),
+                       n_rmats_record_na = sum(has_record & is.na(rmats_psi)),
+                       n_no_record = sum(!has_record),
+                       n_star_filled = sum(star_filled),
+                       n_star_filled_record_na = sum(source == "star (rMATS record, no PSI)"),
+                       n_paired = sum(paired),
+                       mean_rmats_psi = mean(rmats_psi, na.rm = TRUE),
+                       mean_diff = mean(d[paired]),
+                       sd_diff = sd(d[paired]),
+                       median_star_reads_filled = as.numeric(median(star_reads[star_filled]))),
+                   by = .(splice_id, alt_len)],
+         sample = g[, .N, by = .(sample_id, source)])
+  })
+
+  event_diag <- rbindlist(lapply(out, `[[`, "event"))
+  event_diag[is.nan(mean_rmats_psi), mean_rmats_psi := NA_real_]
+  event_diag[is.nan(mean_diff), mean_diff := NA_real_]
+  event_diag[, event_type := event_type]
+  setcolorder(event_diag, c("splice_id", "event_type"))
+
+  list(fill = rbindlist(lapply(out, `[[`, "fill")),
+       event = event_diag,
+       sample = rbindlist(lapply(out, `[[`, "sample"))[
+         , .(n_cells = sum(N)), by = .(sample_id, source)][, event_type := event_type][])
+
+}
+
+# Write STAR PSI fill diagnostics (lists of per-event-type `fill_psi_from_star()`
+# results) to `{out_dir}/{prefix}-star-psi-fill-{event,sample}-summary.*`
+write_star_psi_fill_diagnostics <- function(fill_list, prefix, out_dir){
+
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  arrow::write_parquet(rbindlist(lapply(fill_list, `[[`, "event")),
+                       file.path(out_dir, glue::glue("{prefix}-star-psi-fill-event-summary.parquet")),
+                       compression = "zstd")
+  fwrite(rbindlist(lapply(fill_list, `[[`, "sample")),
+         file.path(out_dir, glue::glue("{prefix}-star-psi-fill-sample-summary.tsv")),
+         sep = "\t")
+
+}
+
+# STAR PSI fill settings, from environment variables:
+#   CTRL_PSI_STAR_FILL=FALSE       turns off the fill of PSI cells without an
+#                                  rMATS PSI (default TRUE)
+#   CTRL_PSI_STAR_MIN_READS=<int>  minimum STAR event reads for a filled PSI (default 8)
+psi_star_fill_settings <- function(results_dir){
+
+  list(on = isTRUE(as.logical(Sys.getenv("CTRL_PSI_STAR_FILL", unset = "TRUE"))),
+       min_reads = as.integer(Sys.getenv("CTRL_PSI_STAR_MIN_READS", unset = "8")),
+       diag_dir = file.path(results_dir, "star-psi-fill-diagnostics"))
+
+}
+
+# Append STAR-filled PSIs for `sample_ids` to a `create_psi_df()` table.
+# Returns list(psi_df, diag); RI events (and a disabled fill) return the table
+# unchanged with diag = NULL.
+add_star_psi_fill <- function(psi_df, rmats_df, event_type, sample_ids, star_df, settings){
+
+  if (!settings$on || !event_type %in% star_psi_event_types) {
+    return(list(psi_df = psi_df, diag = NULL))
+  }
+  print(glue::glue("Filling {event_type} PSI from STAR (>= {settings$min_reads} reads)..."))
+  res <- fill_psi_from_star(rmats_df, event_type, sample_ids, star_df,
+                            min_reads = settings$min_reads)
+  print(glue::glue("  {nrow(res$fill)} sample x event PSIs filled from STAR"))
+  list(psi_df = rbind(psi_df, res$fill), diag = res[c("event", "sample")])
+
+}
+
+# ---- Switches (defaults give the standard run) -----------------------------
+#
+# STAR fill of missing control junction CPMs (in the sample sets that request
+# it): CTRL_CPM_STAR_FILL=FALSE turns it off (default TRUE).
+cpm_star_fill_on <- function(){
+  isTRUE(as.logical(Sys.getenv("CTRL_CPM_STAR_FILL", unset = "TRUE")))
+}
+
+# Junction-only A3SS/A5SS PSI (default; CTRL_PSI_JUNCTION_ONLY=FALSE turns it
+# off): replaces rMATS IncLevel1 of A3SS/A5SS records with long / (long + short) from the rMATS
+# junction counts (NA when both are 0), so that control PSIs use the same
+# definition as the STAR PSI fill. rMATS IJC also counts unspliced reads
+# across the short exon's splice site, which this definition leaves out.
+# Applied to a `load_rmats()` table after its cache file is written; SE and
+# RI records are returned unchanged.
+psi_junction_only_on <- function(){
+  isTRUE(as.logical(Sys.getenv("CTRL_PSI_JUNCTION_ONLY", unset = "TRUE")))
+}
+
+apply_psi_definition <- function(df, event_type){
+  if (!psi_junction_only_on() || !event_type %in% c("A3SS", "A5SS")) return(df)
+  print(glue::glue("Using junction-only {event_type} PSI (long / (long + short))..."))
+  tot <- df$long_to_flanking_count + df$short_to_flanking_count
+  df[, IncLevel1 := fifelse(tot > 0, long_to_flanking_count / tot, NA_real_)]
+  df
 }

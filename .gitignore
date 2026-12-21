@@ -93,6 +93,7 @@ analyses/03-classify-tejs/results/*
 analyses/04-tej-differential-splicing/results/tumor-enriched-oncofetal-junction-splice-events.parquet
 analyses/04-tej-differential-splicing/results/tumor-enriched-oncofetal-junction-diff-splice-event-annotation.tsv.gz
 analyses/04-tej-differential-splicing/results/tumor-enriched-oncofetal-diff-splice-junctions.parquet
+analyses/04-tej-differential-splicing/results/ctrl-psi-gap-filled/
 
 # 05-summarize-TEJs output
 analyses/05-summarize-TEJs/results/tumor-enriched-oncofetal-splice-junctions-cohort-filtered.tsv.gz
@@ -102,6 +103,7 @@ analyses/05-summarize-TEJs/results/recurrent-primary-tumor-enriched-oncofetal-sp
 analyses/05-summarize-TEJs/results/tumor-enriched-oncofetal-splice-junction-cpm-ctrls.parquet
 analyses/05-summarize-TEJs/results/recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated-domain-updated.tsv.gz
 analyses/05-summarize-TEJs/results/recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated.tsv.gz
+analyses/05-summarize-TEJs/results/recurrent-tej-rna-library-bias.tsv.gz
 analyses/05-summarize-TEJs/results/recurrent-primary-tumor-enriched-oncofetal-splice-junctions.tsv.gz
 analyses/05-summarize-TEJs/results/all-tumor-enriched-oncofetal-splice-junctions-annotated.tsv.gz
 analyses/05-summarize-TEJs/results/tumor-enriched-oncofetal-splice-junctions-cohort-filtered.tsv.gz

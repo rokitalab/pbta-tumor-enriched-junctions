@@ -7,7 +7,8 @@
 # This script performs the following:
 # - Loads PBTA splice event data frame and control cohort PSI matrices
 # - calculates dPSIs between tumor event PSIs and control cohort PSIs
-# - Determine consensus differential splicing event associated with each junction, when available
+# - Determine consensus differential splicing event associated with each junction, when available;
+#   splice events with no control PSI in any control cohort are not used
 # - Filter TESJs for those associated with differential splicing event
 
 library(tidyverse)
@@ -18,30 +19,30 @@ library(data.table)
 root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 analysis_dir <- file.path(root_dir, "analyses", "04-tej-differential-splicing")
-results_dir <- file.path(analysis_dir, "results")
+# DS_RESULTS_DIR redirects inputs and outputs and TEJ_RESULTS_DIR the
+# 03-classify-tejs inputs (e.g. for a test run)
+results_dir <- Sys.getenv("DS_RESULTS_DIR",
+                          unset = file.path(analysis_dir, "results"))
+tej_results_dir <- Sys.getenv("TEJ_RESULTS_DIR",
+                              unset = file.path(root_dir, "analyses",
+                                                "03-classify-tejs", "results"))
+# CTRL_PSI_DIR: directory of control PSI matrices; default the module 01
+# matrices with STAR-filled rows for events they lack (02-fill-ctrl-psi-gaps.R)
+ctrl_psi_dir <- Sys.getenv("CTRL_PSI_DIR",
+                           unset = file.path(results_dir, "ctrl-psi-gap-filled"))
+print(glue::glue("Control PSI matrices: {ctrl_psi_dir}"))
 
 # Set file paths
 enr_jc_splice_events_file <- file.path(results_dir,
                                        "tumor-enriched-oncofetal-junction-splice-events.parquet")
 
-gtex_psi_file <- file.path(root_dir, "analyses",
-                           "01-ctrl-rmats-processing",
-                           "results",
-                           "gtex-brain-merged-psi-mat.parquet")
+gtex_psi_file <- file.path(ctrl_psi_dir, "gtex-brain-merged-psi-mat.parquet")
 
-evodevo_psi_file <- file.path(root_dir, "analyses",
-                              "01-ctrl-rmats-processing",
-                              "results",
-                              "evodevo-merged-postnatal-collapsed-psi-mat.parquet")
+evodevo_psi_file <- file.path(ctrl_psi_dir, "evodevo-merged-postnatal-collapsed-psi-mat.parquet")
 
-pedbrain_psi_file <- file.path(root_dir, "analyses",
-                               "01-ctrl-rmats-processing",
-                               "results",
-                               "normal-pedbrain-merged-psi-mat.parquet")
+pedbrain_psi_file <- file.path(ctrl_psi_dir, "normal-pedbrain-merged-psi-mat.parquet")
 
-enr_jcs_annotated_file <- file.path(root_dir, "analyses",
-                                    "03-classify-tejs",
-                                    "results",
+enr_jcs_annotated_file <- file.path(tej_results_dir,
                                     "tumor-enriched-oncofetal-splice-junctions-domain-expr-annotated.tsv.gz")
 
 # Wrangle data
@@ -158,45 +159,22 @@ resolved_top_dpsi <- unique(resolved_top_dpsi[order(-abs(mean_dpsi), splice_id,
                                                     na.last = TRUE)],
                             by = "id")
 
-# Next, take all splice events with no records in any control cohort
-resolved_na_dpsi <- enr_jc_dpsi_df[type_resolved == "Unknown" &
-                                     !id %chin% c(ids_1_n,
-                                                  ids_1_n_collapsed,
-                                                  resolved_top_dpsi$id),
-                                   .(id, sample_id, junction, splice_id,
-                                     psi, mean_dpsi, type, type_resolved)]
-
-# determine if PSI supports greater than 10% reads supporting event (psi > 0.1 for inclusion events, psi < 0.9 for loss events)
-resolved_na_dpsi[, type_resolved := fcase(
-  type %chin% c("A3SS+", "A5SS+", "exon inclusion") & psi > 0.1, type,
-  type == "intron retention" & psi > 0.1, "intron retention",
-  type %chin% c("A3SS-", "A5SS-", "exon skipping") & psi < 0.9, type,
-  # otherwise keep the existing value; fcase's `default` must be length 1,
-  # so use an all-TRUE condition for a row-wise fallback
-  rep(TRUE, .N), type_resolved
-)]
-resolved_na_dpsi <- resolved_na_dpsi[type_resolved != "Unknown"]
-
-# calculate deviation to rank splice event psis, and keep event with greatest deviation
-resolved_na_dpsi[, deviation := fcase(
-  type_resolved %chin% c("A3SS+", "A5SS+",
-                         "exon inclusion", "intron retention"), psi,
-  type_resolved %chin% c("A3SS-", "A5SS-", "exon skipping"), 1 - psi
-)]
-resolved_na_dpsi <- unique(resolved_na_dpsi[order(-deviation, splice_id,
-                                                  na.last = TRUE)],
-                           by = "id")
+# Splice events with no control PSI in any control cohort (mean_dpsi NaN,
+# type_resolved "Unknown") are not used: a sample-junction pair is retained
+# only through an event with a measured control PSI. Pairs whose events all
+# lack control PSI are dropped.
 
 # merge sample junction consensus diff splice events
 merged_resolved_df <- rbindlist(list(resolved_1_n,
                                      resolved_1_n_collapsed,
-                                     resolved_top_dpsi,
-                                     resolved_na_dpsi),
-                                use.names = TRUE, fill = TRUE)
+                                     resolved_top_dpsi),
+                                use.names = TRUE)
+if (any(is.na(merged_resolved_df$mean_dpsi))) {
+  stop("Resolved splice events without a control dPSI")
+}
 setnames(merged_resolved_df, "type_resolved", "event_type_sample")
 setcolorder(merged_resolved_df, c("id", "sample_id", "junction", "splice_id",
-                                  "psi", "mean_dpsi", "event_type_sample",
-                                  "type", "deviation"))
+                                  "psi", "mean_dpsi", "event_type_sample"))
 
 rm(enr_jc_dpsi_df)
 
@@ -245,9 +223,7 @@ enr_jcs_annotated_filtered_df <- enr_jcs_annotated_df %>%
   # report the magnitude of the splicing change, not just its type. These are
   # the values of the single splice event resolved for this sample-junction
   # pair, so merged_resolved_df holds one value per id and the join adds no
-  # rows. mean_dpsi is NaN where the resolved splice event has no record in
-  # any control cohort (~39% of rows) -- that is "not measurable", not "no
-  # change", and must not be read as zero.
+  # rows. Every resolved event has a control PSI, so mean_dpsi is never NaN.
   left_join(merged_resolved_df %>%
               dplyr::select(id,
                             # named _sample to match event_type_sample: this is

@@ -33,10 +33,19 @@ root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 analysis_dir <- file.path(root_dir, "analyses", "05-summarize-TEJs")
 input_dir <- file.path(analysis_dir, "input")
-results_dir <- file.path(analysis_dir, "results")
-plot_dir <- file.path(analysis_dir, "plots")
+# SUMMARY_RESULTS_DIR and SUMMARY_PLOT_DIR redirect outputs and DS_RESULTS_DIR
+# the 04-tej-differential-splicing input (e.g. for a test run)
+results_dir <- Sys.getenv("SUMMARY_RESULTS_DIR",
+                          unset = file.path(analysis_dir, "results"))
+plot_dir <- Sys.getenv("SUMMARY_PLOT_DIR",
+                       unset = file.path(analysis_dir, "plots"))
+ds_results_dir <- Sys.getenv("DS_RESULTS_DIR",
+                             unset = file.path(root_dir, "analyses",
+                                               "04-tej-differential-splicing",
+                                               "results"))
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
 if (!dir.exists(results_dir)) {
-  dir.create(results_dir)
+  dir.create(results_dir, recursive = TRUE)
 }
 
 source(file.path(root_dir, "figures", "theme_for_plots.R"))
@@ -45,9 +54,7 @@ source(file.path(root_dir, "figures", "theme_for_plots.R"))
 Set file paths
 
 ```{r}
-tej_file <- file.path(root_dir, "analyses",
-                      "04-tej-differential-splicing",
-                      "results",
+tej_file <- file.path(ds_results_dir,
                       "tumor-enriched-oncofetal-diff-splice-junctions.parquet")
 
 hist_file <- file.path(root_dir, "analyses",

@@ -21,7 +21,9 @@ root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 analysis_dir <- file.path(root_dir, "analyses", "03-classify-tejs")
 input_dir <- file.path(analysis_dir, "input")
-results_dir <- file.path(analysis_dir, "results")
+# TEJ_RESULTS_DIR redirects inputs and outputs (e.g. for a test run)
+results_dir <- Sys.getenv("TEJ_RESULTS_DIR",
+                          unset = file.path(analysis_dir, "results"))
 if (!dir.exists(results_dir)) {
   dir.create(results_dir)
 }

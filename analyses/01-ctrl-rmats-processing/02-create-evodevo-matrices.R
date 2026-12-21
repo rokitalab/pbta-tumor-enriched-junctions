@@ -17,6 +17,15 @@
 # - calculates prenatal brain matrices grouped by region and developmental stage:
 #   4-5 PCW early embryonic, 6-7 PCW late embryonic, 8-12 PCW early fetal,
 #   13-16 PCW early mid-fetal, and 17-19 PCW late mid-fetal
+# - fills sample junction values that rMATS did not report from STAR junction
+#   counts (normalized against the same rMATS input reads and scaled
+#   per sample to the rMATS scale; 0 when STAR has no
+#   reads), so every sample contributes to every junction's summary. Writes
+#   STAR fill diagnostics to results/star-fill-diagnostics/
+# - fills (unless CTRL_PSI_STAR_FILL=FALSE) SE/A3SS/A5SS sample PSIs with
+#   no rMATS PSI with STAR junction-count PSIs (>= CTRL_PSI_STAR_MIN_READS
+#   STAR reads, default 8) before summarizing; writes STAR PSI fill
+#   diagnostics to results/star-psi-fill-diagnostics/
 
 library(tidyverse)
 library(qs2)
@@ -28,13 +37,18 @@ root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 analysis_dir <- file.path(root_dir, "analyses", "01-ctrl-rmats-processing")
 input_dir <- file.path(analysis_dir, "input")
-results_dir <- file.path(analysis_dir, "results")
+# CTRL_RESULTS_DIR redirects outputs (e.g. for a test run)
+results_dir <- Sys.getenv("CTRL_RESULTS_DIR", unset = file.path(analysis_dir, "results"))
+star_diag_dir <- file.path(results_dir, "star-fill-diagnostics")
 
 # cohort-filtered rMATS tables (parquet) for downstream modules
 ctrl_rmats_dir <- file.path(results_dir, "ctrl-cohort-filtered-rmats")
 dir.create(ctrl_rmats_dir, recursive = TRUE, showWarnings = FALSE)
 
 source(file.path(analysis_dir, "util", "rmats-processing-functions.R"))
+
+# STAR PSI fill (on unless CTRL_PSI_STAR_FILL=FALSE; see psi_star_fill_settings())
+psi_star_fill <- psi_star_fill_settings(results_dir)
 
 # Set file paths
 rmats_files <- list(
@@ -45,6 +59,10 @@ rmats_files <- list(
 )
 read_file <- file.path(data_dir,
                        "evodevo_input_read_counts.tsv")
+
+# STAR junction counts for control cohort samples
+control_sj_file <- file.path(data_dir,
+                             "SJ.merged.control-cohort.tsv.gz")
 
 hist_file <- file.path(data_dir,
                        "evodevo-histologies.tsv")
@@ -111,7 +129,15 @@ evodevo_postnatal_hist <- evodevo_hist %>%
     postnatal_region = sub("-.*", "", evodevo_postnatal_group)
   )
 
-# create empty lists to store PSI matrices and per-sample junction tables
+# Load STAR junction counts (used to fill missing rMATS junction values, and
+# PSIs when the STAR PSI fill is on)
+print("Loading STAR junction counts for Evo-devo samples...")
+star_df <- load_star_junctions(control_sj_file,
+                               sample_ids = evodevo_hist$Kids_First_Biospecimen_ID)
+
+# create empty lists to store PSI matrices, STAR PSI fill diagnostics and
+# per-sample junction tables
+psi_fill_diag <- list()
 postnatal_stage_psi_list <- list()
 collapsed_postnatal_psi_list <- list()
 prenatal_week_psi_list <- list()
@@ -128,9 +154,19 @@ for (event in names(rmats_files)) {
                          sample_ids = evodevo_hist$Kids_First_Biospecimen_ID,
                          cache_file = file.path(ctrl_rmats_dir,
                                                 glue::glue("evodevo-cohort-filtered-rmats_{event}.parquet")))
+  # A3SS/A5SS PSI = long / (long + short) (see apply_psi_definition())
+  rmats_df <- apply_psi_definition(rmats_df, event)
   
   # Build long-form PSI table once, then summarize for each grouping
   psi_df <- create_psi_df(rmats_df, event_type = event)
+
+  # optionally fill PSIs of samples without an rMATS PSI from STAR (all three groupings)
+  psi_fill <- add_star_psi_fill(psi_df, rmats_df, event,
+                                sample_ids = evodevo_hist$Kids_First_Biospecimen_ID,
+                                star_df = star_df, settings = psi_star_fill)
+  psi_fill_diag[[event]] <- psi_fill$diag
+  psi_df <- psi_fill$psi_df
+  rm(psi_fill)
   
   # mean PSI across postnatal samples within brain region AND developmental
   # stage, matching the "-stage-" junction CPM matrices below.
@@ -180,44 +216,64 @@ rm(junction_list)
 evodevo_read_cts <- read_tsv(read_file) %>%
   dplyr::mutate(sample_id = sub("_.*", "", sample_id))
 
-# Collapse junctions reported by more than one splice event to the maximum
-# count per sample, and calculate per-sample CPM once for all groupings
-junction_cpm_df <- compute_junction_cpm(merged_junction_df, evodevo_read_cts)
-rm(merged_junction_df)
-gc()
-
 # Junction CPM matrix groupings: grouping column, sample histology, summary
 # function, and output file prefix
 junction_groupings <- list(
-  list(group_col = "evodevo_postnatal_group", hist = evodevo_postnatal_hist,
-       summary_fun = "mean", prefix = "evodevo-merged-postnatal"),
-  list(group_col = "evodevo_postnatal_stage_group", hist = evodevo_postnatal_hist,
-       summary_fun = "mean", prefix = "evodevo-merged-postnatal-stage"),
-  list(group_col = "evodevo_prenatal_week_group", hist = evodevo_prenatal_hist,
-       summary_fun = "median", prefix = "evodevo-merged-prenatal-week-binned")
+  "postnatal" = list(group_col = "evodevo_postnatal_group",
+                     hist = evodevo_postnatal_hist,
+                     summary_fun = "mean", star_fill = cpm_star_fill_on(),
+                     prefix = "evodevo-merged-postnatal"),
+  "postnatal_stage" = list(group_col = "evodevo_postnatal_stage_group",
+                           hist = evodevo_postnatal_hist,
+                           summary_fun = "mean", star_fill = cpm_star_fill_on(),
+                           prefix = "evodevo-merged-postnatal-stage"),
+  "prenatal_week" = list(group_col = "evodevo_prenatal_week_group",
+                         hist = evodevo_prenatal_hist,
+                         summary_fun = "median", star_fill = cpm_star_fill_on(),
+                         prefix = "evodevo-merged-prenatal-week-binned")
 )
 
-# Generate and save mean (postnatal) or median (prenatal) junction CPM and CPM SD matrices
-for (grouping in junction_groupings) {
-  
-  print(glue::glue("Generating {grouping$prefix} junction CPM matrices..."))
-  
-  junction_mats <- summarize_junction_cpm(junction_cpm_df,
-                                          hist = grouping$hist,
-                                          group_col = grouping$group_col,
-                                          id_col = "Kids_First_Biospecimen_ID",
-                                          summary_fun = grouping$summary_fun)
-  
-  arrow::write_parquet(junction_mats$ct,
+# Collapse junctions reported by more than one splice event to the maximum
+# count per sample, calculate per-sample CPM once for all groupings, fill
+# missing values from STAR, and summarize (in junction chunks)
+print("Generating junction CPM matrices...")
+junction_mats <- summarize_junction_sets_in_chunks(merged_junction_df,
+                                                   read_cts = evodevo_read_cts,
+                                                   sample_sets = junction_groupings,
+                                                   id_col = "Kids_First_Biospecimen_ID",
+                                                   star_df = star_df)
+rm(merged_junction_df, star_df)
+gc()
+
+# Save mean (postnatal) or median (prenatal) junction CPM and CPM SD matrices
+for (grouping in names(junction_groupings)) {
+
+  prefix <- junction_groupings[[grouping]]$prefix
+
+  arrow::write_parquet(junction_mats[[grouping]]$ct,
                        file.path(results_dir,
-                                 glue::glue("{grouping$prefix}-norm-junction-ct-mat.parquet")),
+                                 glue::glue("{prefix}-norm-junction-ct-mat.parquet")),
                        compression = "zstd")
-  
-  arrow::write_parquet(junction_mats$sd,
+
+  arrow::write_parquet(junction_mats[[grouping]]$sd,
                        file.path(results_dir,
-                                 glue::glue("{grouping$prefix}-norm-junction-sd-mat.parquet")),
+                                 glue::glue("{prefix}-norm-junction-sd-mat.parquet")),
                        compression = "zstd")
-  
+
+  write_star_fill_diagnostics(junction_mats[[grouping]]$diag,
+                              prefix = prefix,
+                              out_dir = star_diag_dir)
+
+}
+
+rm(junction_mats)
+gc()
+
+# Save STAR PSI fill diagnostics
+if (psi_star_fill$on) {
+  write_star_psi_fill_diagnostics(compact(psi_fill_diag),
+                                  prefix = "evodevo",
+                                  out_dir = psi_star_fill$diag_dir)
 }
 
 # Merge and save PSI matrices

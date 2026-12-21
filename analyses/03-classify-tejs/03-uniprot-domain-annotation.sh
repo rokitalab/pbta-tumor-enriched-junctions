@@ -3,7 +3,8 @@
 set -euo pipefail
 
 # set results dir
-output_dir="results"
+# TEJ_RESULTS_DIR redirects inputs and outputs (e.g. for a test run)
+output_dir="${TEJ_RESULTS_DIR:-results}"
 
 # GENCODE annotation used to define protein-coding CDS
 gtf_file="../../data/gencode.v50.primary_assembly.annotation.gtf.gz"

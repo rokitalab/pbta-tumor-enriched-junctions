@@ -17,8 +17,17 @@
 # - pulls splice event junction coordinates (in row chunks) and normalizes against rMATS input reads
 # - merges junctions across SE/RI/A3SS/A5SS, keeping the maximum count per sample
 #   when a junction is reported by more than one splice event (matches PBTA processing)
+# - fills brain sample junction values that rMATS did not report from STAR
+#   junction counts (normalized against the same rMATS input reads and scaled
+#   per sample to the rMATS scale; 0 when STAR has no reads), so every brain
+#   sample contributes to every junction's mean and SD. Non-brain samples are not in the control STAR file and keep
+#   rMATS-only values. Writes STAR fill diagnostics to results/star-fill-diagnostics/
 # - calculates separate brain and non-brain mean and SD junction CPM matrices
 # - output files are prefixed "gtex-brain-" or "gtex-nonbrain-"
+# - fills (unless CTRL_PSI_STAR_FILL=FALSE) SE/A3SS/A5SS brain sample PSIs with
+#   no rMATS PSI with STAR junction-count PSIs (>= CTRL_PSI_STAR_MIN_READS
+#   STAR reads, default 8) before summarizing; writes STAR PSI fill
+#   diagnostics to results/star-psi-fill-diagnostics/
 
 library(tidyverse)
 library(qs2)
@@ -33,13 +42,18 @@ root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 analysis_dir <- file.path(root_dir, "analyses", "01-ctrl-rmats-processing")
 input_dir <- file.path(analysis_dir, "input")
-results_dir <- file.path(analysis_dir, "results")
+# CTRL_RESULTS_DIR redirects outputs (e.g. for a test run)
+results_dir <- Sys.getenv("CTRL_RESULTS_DIR", unset = file.path(analysis_dir, "results"))
+star_diag_dir <- file.path(results_dir, "star-fill-diagnostics")
 
 # cohort-filtered rMATS tables (parquet) for downstream modules
 ctrl_rmats_dir <- file.path(results_dir, "ctrl-cohort-filtered-rmats")
 dir.create(ctrl_rmats_dir, recursive = TRUE, showWarnings = FALSE)
 
 source(file.path(analysis_dir, "util", "rmats-processing-functions.R"))
+
+# STAR PSI fill (on unless CTRL_PSI_STAR_FILL=FALSE; see psi_star_fill_settings())
+psi_star_fill <- psi_star_fill_settings(results_dir)
 
 # Number of rMATS rows processed at a time during junction extraction, and
 # number of junctions summarized at a time when building CPM matrices
@@ -55,6 +69,10 @@ gtex_rmats_files <- list(
 )
 gtex_read_file <- file.path(data_dir,
                             "gtex_input_read_counts.tsv")
+
+# STAR junction counts for control cohort samples
+control_sj_file <- file.path(data_dir,
+                             "SJ.merged.control-cohort.tsv.gz")
 
 # GTEx metadata
 hist_file <- file.path(data_dir,
@@ -102,16 +120,25 @@ gtex_nonbrain_under40_hist <- gtex_hist %>%
 sample_sets <- list(
   "brain" = list(hist = as.data.table(gtex_brain_under40_hist),
                  group_col = "gtex_subgroup",
-                 prefix = "gtex-brain"),
+                 prefix = "gtex-brain",
+                 star_fill = cpm_star_fill_on()),
   "nonbrain" = list(hist = as.data.table(gtex_nonbrain_under40_hist),
                     group_col = "nonbrain_group",
-                    prefix = "gtex-nonbrain")
+                    prefix = "gtex-nonbrain",
+                    star_fill = FALSE)
 )
 
 all_gtex_ids <- c(gtex_brain_ids, gtex_nonbrain_ids)
 
-# create empty lists to store PSI matrices (by sample set) and per-sample junction tables (by event)
+# Load STAR junction counts for brain samples (used to fill missing rMATS
+# junction values, and brain PSIs when the STAR PSI fill is on)
+print("Loading STAR junction counts for GTEx brain samples...")
+star_df <- load_star_junctions(control_sj_file, sample_ids = gtex_brain_ids)
+
+# create empty lists to store PSI matrices (by sample set), STAR PSI fill
+# diagnostics and per-sample junction tables (by event)
 psi_list <- lapply(sample_sets, function(x) list())
+psi_fill_diag <- list()
 junction_list <- list()
 
 for (event in names(gtex_rmats_files)) {
@@ -125,20 +152,28 @@ for (event in names(gtex_rmats_files)) {
                          sample_ids = all_gtex_ids,
                          cache_file = file.path(ctrl_rmats_dir,
                                                 glue::glue("gtex-cohort-filtered-rmats_{event}.parquet")))
+  # A3SS/A5SS PSI = long / (long + short) (see apply_psi_definition())
+  rmats_df <- apply_psi_definition(rmats_df, event)
 
   # Build long-form PSI table once, then create average psi matrices
   # (splice event ids x groups) for each sample set
   psi_df <- create_psi_df(rmats_df, event_type = event)
 
+  # optionally fill brain sample PSIs without an rMATS PSI from STAR; the
+  # appended rows are brain samples only, so non-brain summaries are unchanged
+  psi_fill <- add_star_psi_fill(psi_df, rmats_df, event, sample_ids = gtex_brain_ids,
+                                star_df = star_df, settings = psi_star_fill)
+  psi_fill_diag[[event]] <- psi_fill$diag
+
   for (set in names(sample_sets)) {
-    psi_list[[set]][[event]] <- summarize_psi(psi_df,
+    psi_list[[set]][[event]] <- summarize_psi(if (isTRUE(sample_sets[[set]]$star_fill)) psi_fill$psi_df else psi_df,
                                               hist = sample_sets[[set]]$hist,
                                               id_col = "Kids_First_Biospecimen_ID",
                                               group_col = sample_sets[[set]]$group_col) %>%
       dplyr::mutate(splicing_case = event)
   }
 
-  rm(psi_df)
+  rm(psi_df, psi_fill)
 
   # Define junction IDs and build the long-form junction table (one row per
   # sample x junction), processing the rMATS rows in chunks
@@ -177,8 +212,9 @@ junction_mats <- summarize_junction_sets_in_chunks(merged_junction_df,
                                                    read_cts = gtex_read_cts,
                                                    sample_sets = sample_sets,
                                                    id_col = "Kids_First_Biospecimen_ID",
-                                                   junction_chunk_size = junction_chunk_size)
-rm(merged_junction_df)
+                                                   junction_chunk_size = junction_chunk_size,
+                                                   star_df = star_df)
+rm(merged_junction_df, star_df)
 gc()
 
 for (set in names(sample_sets)) {
@@ -193,10 +229,23 @@ for (set in names(sample_sets)) {
                                  glue::glue("{sample_sets[[set]]$prefix}-merged-norm-junction-sd-mat.parquet")),
                        compression = "zstd")
 
+  if (!is.null(junction_mats[[set]]$diag)) {
+    write_star_fill_diagnostics(junction_mats[[set]]$diag,
+                                prefix = sample_sets[[set]]$prefix,
+                                out_dir = star_diag_dir)
+  }
+
 }
 
 rm(junction_mats)
 gc()
+
+# Save STAR PSI fill diagnostics (brain samples)
+if (psi_star_fill$on) {
+  write_star_psi_fill_diagnostics(compact(psi_fill_diag),
+                                  prefix = "gtex-brain",
+                                  out_dir = psi_star_fill$diag_dir)
+}
 
 # Merge and save PSI matrices for each sample set
 for (set in names(sample_sets)) {

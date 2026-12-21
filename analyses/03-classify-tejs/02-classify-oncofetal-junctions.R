@@ -9,7 +9,29 @@ library(tidyverse)
 # Define analysis directories and input/output file paths.
 root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 analysis_dir <- file.path(root_dir, "analyses", "03-classify-tejs")
-results_dir <- file.path(analysis_dir, "results")
+
+# Optional settings (defaults give the standard run; see
+# 01-classify-tumor-enriched-junctions.R):
+# - TEJ_RESULTS_DIR: input (stage-01 calls) and output directory
+# - CTRL_RESULTS_DIR: directory of control junction CPM matrices
+# - STAR_ONLY_CTRL_DIR: directory of STAR-derived Evo-Devo CPM matrices for
+#   junctions absent from the control rMATS matrices; their rows are added for
+#   tumor-enriched junctions missing from the Evo-Devo matrices. Default
+#   <TEJ_RESULTS_DIR>/star-only-ctrl-matrices; empty to run without them.
+results_dir <- Sys.getenv("TEJ_RESULTS_DIR",
+                          unset = file.path(analysis_dir, "results"))
+ctrl_results_dir <- Sys.getenv("CTRL_RESULTS_DIR",
+                               unset = file.path(root_dir, "analyses",
+                                                 "01-ctrl-rmats-processing",
+                                                 "results"))
+star_only_ctrl_dir <- Sys.getenv("STAR_ONLY_CTRL_DIR",
+                                 unset = file.path(results_dir,
+                                                   "star-only-ctrl-matrices"))
+if (nzchar(star_only_ctrl_dir) && !dir.exists(star_only_ctrl_dir)) {
+  stop(glue::glue("{star_only_ctrl_dir} not found: run 00-make-star-only-ctrl-matrices.R ",
+                  "first, or set STAR_ONLY_CTRL_DIR= (empty) to run without ",
+                  "STAR-derived control CPMs."))
+}
 junction_annotation_file <- file.path(
   root_dir,
   "analyses",
@@ -19,14 +41,11 @@ junction_annotation_file <- file.path(
 )
 
 tumor_enriched_file <- file.path(results_dir, "tumor-enriched-junctions.parquet")
-prenatal_junction_mat_file <- file.path(root_dir, "analyses",
-                                        "01-ctrl-rmats-processing", "results",
+prenatal_junction_mat_file <- file.path(ctrl_results_dir,
                                         "evodevo-merged-prenatal-week-binned-norm-junction-ct-mat.parquet")
-postnatal_junction_mat_file <- file.path(root_dir, "analyses",
-                                         "01-ctrl-rmats-processing", "results",
+postnatal_junction_mat_file <- file.path(ctrl_results_dir,
                                          "evodevo-merged-postnatal-stage-norm-junction-ct-mat.parquet")
-postnatal_junction_sd_file <- file.path(root_dir, "analyses",
-                                        "01-ctrl-rmats-processing", "results",
+postnatal_junction_sd_file <- file.path(ctrl_results_dir,
                                         "evodevo-merged-postnatal-stage-norm-junction-sd-mat.parquet")
 
 print("Loading tumor-enriched junctions and Evo-Devo matrices...")
@@ -46,6 +65,41 @@ junctions_to_classify <- merged_enr_jc_df %>%
 prenatal_junction_mat <- arrow::read_parquet(prenatal_junction_mat_file) %>%
   dplyr::filter(junction %in% junctions_to_classify$junction) %>%
   rename_with(~ paste0("prenatal_mean_cpm_", .x), -junction)
+
+# Add STAR-derived Evo-Devo CPMs for candidate junctions missing from each
+# Evo-Devo matrix (unless STAR_ONLY_CTRL_DIR is empty).
+if (nzchar(star_only_ctrl_dir)) {
+  add_star_only <- function(mat, file_name, col_prefix) {
+    star_only <- arrow::read_parquet(file.path(star_only_ctrl_dir, file_name)) %>%
+      dplyr::filter(junction %in% junctions_to_classify$junction,
+                    !junction %in% mat$junction) %>%
+      rename_with(~ paste0(col_prefix, .x), -junction)
+    if (!setequal(names(star_only), names(mat))) {
+      stop(glue::glue("STAR-derived matrix {file_name} must have the same ",
+                      "groups as the control matrix."))
+    }
+    print(glue::glue("Adding STAR-derived rows for {nrow(star_only)} ",
+                     "junction(s) from {file_name}."))
+    bind_rows(mat, star_only)
+  }
+  prenatal_junction_mat <- add_star_only(
+    prenatal_junction_mat,
+    "evodevo-merged-prenatal-week-binned-norm-junction-ct-mat.parquet",
+    "prenatal_mean_cpm_"
+  )
+  evodevo_junction_mat <- add_star_only(
+    evodevo_junction_mat %>%
+      dplyr::filter(junction %in% junctions_to_classify$junction),
+    "evodevo-merged-postnatal-stage-norm-junction-ct-mat.parquet",
+    "mean_cpm_"
+  )
+  evodevo_sd_mat <- add_star_only(
+    evodevo_sd_mat %>%
+      dplyr::filter(junction %in% junctions_to_classify$junction),
+    "evodevo-merged-postnatal-stage-norm-junction-sd-mat.parquet",
+    "sd_cpm_"
+  )
+}
 
 # Identify the corresponding prenatal CPM and postnatal CPM/SD columns.
 postnatal_mean_cols <- grep("^mean_cpm_", names(evodevo_junction_mat), value = TRUE)
