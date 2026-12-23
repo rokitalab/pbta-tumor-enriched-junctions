@@ -3,7 +3,7 @@ set -o pipefail
 
 # Use the OpenPBTA bucket as the default.
 URL=${SPLICE_URL:-https://s3.amazonaws.com/bti-openaccess-us-east-1-prd-rokita-lab/splicing-neoepitopes}
-RELEASE=${SPLICE_RELEASE:-v13}
+RELEASE=${SPLICE_RELEASE:-v14}
 
 # Remove old symlinks in data
 find data -type l -delete
