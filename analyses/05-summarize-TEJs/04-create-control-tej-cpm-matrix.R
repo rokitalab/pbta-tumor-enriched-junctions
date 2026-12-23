@@ -6,10 +6,17 @@
 
 # This script performs the following:
 # - loads cohort-filtered control rMATS parquet files (written by
-#   01-ctrl-rmats-processing), reading only rows for recurrent TEJ genes and
-#   control cohort samples
-# - pulls splice event junction coordinates and normalizes against rMATS input reads
-# - saves a per-sample control TEJ CPM matrix
+#   01-ctrl-rmats-processing), reading only rows for control cohort samples
+# - pulls splice event junction coordinates, keeps recurrent TEJs (matched by
+#   junction only, not gene symbol) and normalizes against rMATS input reads
+# - fills junction/sample values that rMATS did not report from STAR unique
+#   junction reads, with the same function, read counts and per-sample scale
+#   factors as the STAR CPM fill in 01-ctrl-rmats-processing (0 when STAR has no
+#   reads). Retained-intron junctions have no STAR intron and keep rMATS values
+#   only (NA where rMATS reported none). Set CTRL_CPM_STAR_FILL=FALSE for an
+#   rMATS-only matrix
+# - saves a per-sample control TEJ CPM matrix with a row for every recurrent TEJ
+#   (rMATS-only: a row for every recurrent TEJ rMATS reported in a control)
 
 library(tidyverse)
 library(arrow)
@@ -24,6 +31,14 @@ results_dir <- file.path(analysis_dir, "results")
 
 source(file.path(analysis_dir,
                  "util", "rmats-processing-functions.R"))
+
+# STAR fill functions from 01-ctrl-rmats-processing. Loaded into their own
+# environment because both modules' util scripts define functions with the same
+# names (e.g. create_junction_df())
+ctrl_module_dir <- file.path(root_dir, "analyses", "01-ctrl-rmats-processing")
+ctrl_fns <- new.env()
+sys.source(file.path(ctrl_module_dir, "util", "rmats-processing-functions.R"),
+           envir = ctrl_fns)
 
 # Set file paths
 
@@ -86,15 +101,15 @@ ctrl_hist_file <- file.path(root_dir, "analyses",
                             "results",
                             "control-cohort-histologies.tsv")
 
+# STAR junction counts and per-sample STAR-to-rMATS scale factors
+control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.tsv.gz")
+star_diag_dir <- file.path(ctrl_module_dir, "results", "star-fill-diagnostics")
+
 recur_tej_file <- file.path(results_dir,
                              "recurrent-primary-tumor-enriched-oncofetal-splice-junctions.tsv.gz")
 
 # Wrangle data
 recur_tej_df <- read_tsv(recur_tej_file)
-# Individual genes of the recurrent TEJs; rMATS joins the symbols of
-# overlapping genes with "," (e.g. "DISC1,TSNAX-DISC1")
-tej_genes <- unique(str_trim(unlist(strsplit(na.omit(recur_tej_df$gene_symbol),
-                                             ",", fixed = TRUE))))
 
 # Load read counts
 gtex_read_cts <- read_tsv(gtex_read_file) %>%
@@ -170,14 +185,11 @@ for (cohort in names(cohort_list)){
   for (event in names(file_list)){
     
     print(glue::glue("loading {cohort} {event} rmats..."))
-    # filter for recurrent TEJ genes and cohort samples while reading. This
-    # only limits what is loaded; TEJs are matched by junction below. Every
-    # multi-gene row is kept, because its symbol string can list the TEJ's
-    # genes in any order or together with other genes.
+    # filter for cohort samples while reading. Rows are not filtered by gene:
+    # rMATS can report the same junction under different gene symbols, so TEJs
+    # are matched by junction below.
     rmats <- open_dataset(file_list[[event]]) %>%
-      dplyr::filter(geneSymbol %in% tej_genes |
-                      grepl(",", geneSymbol, fixed = TRUE),
-                    sample_id %in% cohort_ids) %>%
+      dplyr::filter(sample_id %in% cohort_ids) %>%
       dplyr::collect() %>%
       as.data.table()
     
@@ -223,9 +235,71 @@ merged_ctrl_tej_df <- cohort_jc_list[["GTEx"]] %>%
 
 # Generate tej cpm matrix
 print("Generating TEJ cpm matrix...")
-ctrl_tej_cpm_mat <- generate_norm_junction_mat(merged_ctrl_tej_df,
-                                           read_cts,
-                                           "sample_id")
+if (ctrl_fns$cpm_star_fill_on()) {
+  
+  tej_junctions <- sort(unique(recur_tej_df$junction), method = "radix")
+  ctrl_ids <- unique(ctrl_hist$sample_id)
+  read_cts_dt <- as.data.table(read_cts)[sample_id %chin% ctrl_ids,
+                                         .(sample_id, used_read_count)]
+  
+  # scale factors estimated by the 01-ctrl-rmats-processing STAR CPM fill;
+  # Evo-Devo postnatal samples are listed in two files with the same factor
+  star_scale <- list.files(star_diag_dir, pattern = "-star-fill-sample-summary.tsv$",
+                           full.names = TRUE) %>%
+    lapply(fread, select = c("sample_id", "star_scale")) %>%
+    rbindlist() %>%
+    unique()
+  
+  # every control sample needs exactly one read count and one scale factor
+  for (tbl in list(read_cts_dt, star_scale)) {
+    if (anyDuplicated(tbl$sample_id) || !all(ctrl_ids %in% tbl$sample_id)) {
+      stop("Every control sample needs exactly one rMATS read count and one ",
+           "STAR scale factor (star-fill-diagnostics from 01-ctrl-rmats-processing).")
+    }
+  }
+  
+  print("Loading control STAR junction counts...")
+  star_df <- ctrl_fns$load_star_junctions(control_sj_file, sample_ids = ctrl_ids)
+  star_fill <- ctrl_fns$prepare_star_fill(star_df, tej_junctions)
+  rm(star_df)
+  
+  # rMATS CPMs, with junctions coded as positions in `tej_junctions`
+  tej_cpm_df <- ctrl_fns$compute_junction_cpm(merged_ctrl_tej_df, read_cts_dt)
+  tej_cpm_df[, junction := chmatch(junction, tej_junctions)]
+  
+  # the fill covers junctions with at least one record, so add one empty record
+  # for each TEJ that rMATS did not report in any control sample
+  absent_tejs <- setdiff(seq_along(tej_junctions), tej_cpm_df$junction)
+  if (length(absent_tejs) > 0) {
+    tej_cpm_df <- rbind(tej_cpm_df,
+                        data.table(sample_id = ctrl_ids[[1]],
+                                   junction = absent_tejs),
+                        fill = TRUE)
+  }
+  
+  filled_cpm_df <- ctrl_fns$fill_junction_cpm_from_star(tej_cpm_df,
+                                                        sample_ids = ctrl_ids,
+                                                        star_fill = star_fill,
+                                                        read_cts = read_cts_dt,
+                                                        star_scale = star_scale)$cpm
+  
+  print(glue::glue("{length(absent_tejs)} of {length(tej_junctions)} TEJs have no ",
+                   "control rMATS record; {sum(is.na(star_fill$jc_intron))} TEJs are ",
+                   "retained-intron junctions that STAR cannot fill."))
+  print("Junction/sample values by source:")
+  print(filled_cpm_df[!is.na(junction_cpm), .N, by = cpm_source])
+  
+  ctrl_tej_cpm_mat <- dcast(filled_cpm_df, junction ~ sample_id,
+                            value.var = "junction_cpm")
+  ctrl_tej_cpm_mat[, junction := tej_junctions[junction]]
+  
+} else {
+  
+  ctrl_tej_cpm_mat <- generate_norm_junction_mat(merged_ctrl_tej_df,
+                                                 read_cts,
+                                                 "sample_id")
+  
+}
 
 # write to output
 arrow::write_parquet(ctrl_tej_cpm_mat,

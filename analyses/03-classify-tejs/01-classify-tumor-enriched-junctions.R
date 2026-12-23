@@ -14,11 +14,42 @@ library(tidyverse)
 root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 analysis_dir <- file.path(root_dir, "analyses", "03-classify-tejs")
-results_dir <- file.path(analysis_dir, "results")
+
+# Optional settings (defaults give the standard run):
+# - TEJ_RESULTS_DIR: output directory
+# - CTRL_RESULTS_DIR: directory of control junction CPM matrices
+# - TEJ_SAMPLE_IDS: file of PBTA sample IDs (one per line) to classify.
+# - STAR_ONLY_CTRL_DIR: directory of STAR-derived control CPM matrices for
+#   junctions absent from the control rMATS matrices (same file names as
+#   CTRL_RESULTS_DIR), written by 00-make-star-only-ctrl-matrices.R; default
+#   <TEJ_RESULTS_DIR>/star-only-ctrl-matrices. Every tumor-specific candidate
+#   is classified against these values (CPM 0 where the reference samples
+#   have no STAR reads), and NA cells of junctions missing from only some
+#   control matrices are filled from them. Set it to an empty string to run
+#   without them (rMATS-only controls): candidates with unique reads in a
+#   reference sample are then excluded and the rest are kept as
+#   `No ctrl expr`.
+results_dir <- Sys.getenv("TEJ_RESULTS_DIR",
+                          unset = file.path(analysis_dir, "results"))
+ctrl_results_dir <- Sys.getenv("CTRL_RESULTS_DIR",
+                               unset = file.path(root_dir, "analyses",
+                                                 "01-ctrl-rmats-processing",
+                                                 "results"))
+sample_ids_file <- Sys.getenv("TEJ_SAMPLE_IDS", unset = "")
+star_only_ctrl_dir <- Sys.getenv("STAR_ONLY_CTRL_DIR",
+                                 unset = file.path(results_dir,
+                                                   "star-only-ctrl-matrices"))
+if (nzchar(star_only_ctrl_dir) && !dir.exists(star_only_ctrl_dir)) {
+  stop(glue::glue("{star_only_ctrl_dir} not found: run 00-make-star-only-ctrl-matrices.R ",
+                  "first, or set STAR_ONLY_CTRL_DIR= (empty) to run without ",
+                  "STAR-derived control CPMs."))
+}
 
 if (!dir.exists(results_dir)) {
-    dir.create(results_dir)
+    dir.create(results_dir, recursive = TRUE)
 }
+print(glue::glue("Control matrices: {ctrl_results_dir}"))
+print(glue::glue("Results: {results_dir}"))
 
 source(file.path(analysis_dir, "util", "other-functions.R"))
 
@@ -33,34 +64,29 @@ pbta_junction_file <- file.path(root_dir, "analyses",
 control_sj_file <- file.path(data_dir,
                              "SJ.merged.control-cohort.tsv.gz")
 
+# control cohort samples; only the reference samples' STAR junctions are used
+# to exclude tumor-specific junctions
+control_hist_file <- file.path(root_dir, "analyses",
+                               "00-create-cohort-histologies",
+                               "results",
+                               "control-cohort-histologies.tsv")
+
 # GTEx
-gtex_junction_mat_file <- file.path(root_dir, "analyses",
-                                    "01-ctrl-rmats-processing",
-                                    "results",
+gtex_junction_mat_file <- file.path(ctrl_results_dir,
                                     "gtex-brain-merged-norm-junction-ct-mat.parquet")
-gtex_junction_sd_file <- file.path(root_dir, "analyses",
-                                   "01-ctrl-rmats-processing",
-                                   "results",
+gtex_junction_sd_file <- file.path(ctrl_results_dir,
                                    "gtex-brain-merged-norm-junction-sd-mat.parquet")
 
 # Evo-devo postnatal brain (collapsed to forebrain and hindbrain reference groups)
-evodevo_junction_mat_file <- file.path(root_dir, "analyses",
-                                       "01-ctrl-rmats-processing",
-                                       "results",
+evodevo_junction_mat_file <- file.path(ctrl_results_dir,
                                        "evodevo-merged-postnatal-norm-junction-ct-mat.parquet")
-evodevo_junction_sd_file <- file.path(root_dir, "analyses",
-                                      "01-ctrl-rmats-processing",
-                                      "results",
+evodevo_junction_sd_file <- file.path(ctrl_results_dir,
                                       "evodevo-merged-postnatal-norm-junction-sd-mat.parquet")
 
 # pediatric normal brain
-pedbrain_junction_mat_file <- file.path(root_dir, "analyses",
-                                        "01-ctrl-rmats-processing",
-                                        "results",
+pedbrain_junction_mat_file <- file.path(ctrl_results_dir,
                                         "normal-pedbrain-merged-norm-junction-ct-mat.parquet")
-pedbrain_junction_sd_file <- file.path(root_dir, "analyses",
-                                       "01-ctrl-rmats-processing",
-                                       "results",
+pedbrain_junction_sd_file <- file.path(ctrl_results_dir,
                                        "normal-pedbrain-merged-norm-junction-sd-mat.parquet")
 
 ## Wrangle data
@@ -77,13 +103,27 @@ jc_code <- as.integer(pbta_junction_df$junction)
 sample_code <- as.integer(pbta_junction_df$sample_id)
 n_sample_levels <- nlevels(pbta_junction_df$sample_id)
 
-# Define the novel-junction prevalence cutoff for the cohort currently being
-# surveyed. A junction must occur in fewer than 25% of retained samples.
-n_samples_surveyed <- sum(tabulate(sample_code, nbins = n_sample_levels) > 0)
-novel_junction_sample_cutoff <- 0.25 * n_samples_surveyed
-
-print(glue::glue("Loaded {n_samples_surveyed} PBTA samples and ",
+print(glue::glue("Loaded {n_sample_levels} PBTA samples and ",
                  "{nrow(pbta_junction_df)} PBTA junction rows."))
+
+# Restrict to the requested samples, if any.
+if (nzchar(sample_ids_file)) {
+  keep_sample_ids <- unique(readLines(sample_ids_file))
+  missing_ids <- setdiff(keep_sample_ids, levels(pbta_junction_df$sample_id))
+  if (length(missing_ids) > 0) {
+    warning(glue::glue("{length(missing_ids)} requested sample(s) have no PBTA ",
+                       "junctions."), call. = FALSE)
+  }
+  pbta_junction_df <- droplevels(
+    pbta_junction_df[pbta_junction_df$sample_id %in% keep_sample_ids, ]
+  )
+  jc_levels <- levels(pbta_junction_df$junction)
+  jc_code <- as.integer(pbta_junction_df$junction)
+  sample_code <- as.integer(pbta_junction_df$sample_id)
+  n_sample_levels <- nlevels(pbta_junction_df$sample_id)
+  print(glue::glue("Restricted to {n_sample_levels} samples and ",
+                   "{nrow(pbta_junction_df)} PBTA junction rows."))
+}
 
 # Splice boundary (intron) for each distinct junction. Junctions sharing a
 # boundary share an integer boundary code. The chromosome is part of the
@@ -138,20 +178,129 @@ ctrl_junction_mat <- gtex_junction_mat %>%
   full_join(evodevo_junction_mat) %>%
   full_join(pedbrain_junction_mat)
 
-# Filter out junctions with mean CPM >= 10 in any control group.
-keep_cols <- !grepl("junction", colnames(ctrl_junction_mat))
-
-ctrl_junction_mat <- ctrl_junction_mat[
-  rowSums(
-    as.data.frame(ctrl_junction_mat)[, keep_cols, drop = FALSE] >= 10,
-    na.rm = TRUE
-  ) == 0,
-]
-
 # merge control sd cpm matrices
 ctrl_sd_mat <- gtex_sd_mat %>%
   full_join(evodevo_sd_mat) %>%
   full_join(pedbrain_sd_mat)
+
+#### tumor-specific candidates: junctions not found in the control matrices
+
+# Boundaries of PBTA junctions present in the control rMATS matrices.
+jc_in_ctrl <- jc_levels %in% ctrl_sd_mat$junction
+ctrl_boundaries <- unique(jc_boundary[jc_in_ctrl])
+
+# get junctions not in controls
+# Exclude retained introns, represented as zero-length junctions whose two
+# splice boundaries are identical (fields 3 and 4). Candidates sharing a
+# boundary with a control junction are kept when STAR-derived control CPMs
+# are used, so they are compared and can make their boundary non-specific
+# below; with rMATS-only controls they cannot be compared and are excluded.
+ts_candidate <- which(!jc_in_ctrl)
+ts_fields <- stringr::str_split_fixed(jc_levels[ts_candidate], ":|-|_", 5)
+ts_junctions <- tibble(
+  junction = jc_levels[ts_candidate],
+  chr = ts_fields[, 1],
+  up_coord = ts_fields[, 3],
+  down_coord = ts_fields[, 4],
+  boundary = jc_boundary[ts_candidate]
+) %>%
+  dplyr::filter(up_coord != down_coord,
+                nzchar(star_only_ctrl_dir) | !boundary %in% ctrl_boundaries)
+rm(ts_fields)
+
+# Candidates absent from the control rMATS matrices but observed in the
+# independent control STAR SJ data: supported by unique reads in at least one
+# sample of the reference cohorts used here (GTEx brain, postnatal Evo-Devo
+# and pediatric brain). Prenatal Evo-Devo and brain cell type samples are not
+# references here, so their STAR junctions are ignored.
+control_sample_ids <- readr::read_tsv(control_hist_file,
+                                      col_types = readr::cols(.default = "c")) %>%
+  dplyr::filter(cohort %in% c("GTEx", "Pediatric brain") |
+                  (cohort == "Evo-devo" &
+                     !grepl("Week Post Conception", subgroup))) %>%
+  dplyr::pull(sample_id)
+
+print(glue::glue("Checking {length(unique(control_sample_ids))} reference ",
+                 "samples in the control SJ file..."))
+
+control_sj_matches <- find_control_sj_matches(ts_junctions$junction,
+                                              control_sj_file,
+                                              sample_ids = control_sample_ids)
+
+# Save the STAR-matched candidates for auditability.
+readr::write_tsv(control_sj_matches,
+                 file.path(results_dir, "control-sj-matched-junctions.tsv.gz"))
+
+# Classify every tumor-specific candidate against STAR-derived control CPMs
+# (unless STAR_ONLY_CTRL_DIR is empty): append their STAR-derived mean and SD
+# rows to the control matrices, so they are evaluated like any other control
+# junction below. Candidates without STAR reads in any reference sample have
+# mean and SD 0, so their fold change uses the pseudocount and their SNR is
+# Inf.
+if (nzchar(star_only_ctrl_dir)) {
+  read_star_only <- function(prefix, stat) {
+    arrow::read_parquet(file.path(
+      star_only_ctrl_dir,
+      glue::glue("{prefix}-norm-junction-{stat}-mat.parquet")
+    )) %>%
+      rename_with(~ paste0(if (stat == "ct") "mean_cpm_" else "sd_cpm_", .x),
+                  -junction)
+  }
+  prefixes <- c("gtex-brain-merged", "evodevo-merged-postnatal",
+                "normal-pedbrain-merged")
+  star_only_mean <- purrr::reduce(lapply(prefixes, read_star_only, stat = "ct"),
+                                  full_join, by = "junction")
+  star_only_sd <- purrr::reduce(lapply(prefixes, read_star_only, stat = "sd"),
+                                full_join, by = "junction")
+
+  # Junctions in some control matrices but absent from others have NA in the
+  # absent cohorts' columns. When the STAR-derived matrices cover them
+  # (00-make-star-only-ctrl-matrices.R with STAR_ONLY_SCOPE=per-matrix), fill
+  # those NA cells with the STAR-derived values.
+  fill_na_cells <- function(mat, star) {
+    idx <- match(mat$junction, star$junction)
+    n_filled <- 0L
+    for (col in intersect(setdiff(names(mat), "junction"), names(star))) {
+      fill <- is.na(mat[[col]]) & !is.na(idx)
+      fill[fill] <- !is.na(star[[col]][idx[fill]])
+      mat[[col]][fill] <- star[[col]][idx[fill]]
+      n_filled <- n_filled + sum(fill)
+    }
+    print(glue::glue("Filled {n_filled} missing control matrix cells with STAR-derived values."))
+    mat
+  }
+  ctrl_junction_mat <- fill_na_cells(ctrl_junction_mat, star_only_mean)
+  ctrl_sd_mat <- fill_na_cells(ctrl_sd_mat, star_only_sd)
+
+  star_only_mean <- star_only_mean %>%
+    dplyr::filter(junction %in% ts_junctions$junction)
+  star_only_sd <- star_only_sd %>%
+    dplyr::filter(junction %in% ts_junctions$junction)
+
+  if (!setequal(names(star_only_mean), names(ctrl_junction_mat)) ||
+      !setequal(names(star_only_sd), names(ctrl_sd_mat))) {
+    stop("STAR-derived control matrices must have the same groups as the control matrices.")
+  }
+  if (any(star_only_mean$junction %in% ctrl_sd_mat$junction)) {
+    stop("STAR-derived control junctions must be absent from the control matrices.")
+  }
+  missing_star_only <- union(setdiff(ts_junctions$junction, star_only_mean$junction),
+                             setdiff(ts_junctions$junction, star_only_sd$junction))
+  if (length(missing_star_only) > 0) {
+    stop(glue::glue("{length(missing_star_only)} tumor-specific candidate junction(s) ",
+                    "have no STAR-derived control CPMs."))
+  }
+
+  print(glue::glue("Adding STAR-derived control CPMs for ",
+                   "{nrow(star_only_mean)} tumor-specific candidate junction(s)."))
+  ctrl_junction_mat <- bind_rows(ctrl_junction_mat, star_only_mean)
+  ctrl_sd_mat <- bind_rows(ctrl_sd_mat, star_only_sd)
+  rm(star_only_mean, star_only_sd)
+}
+
+# Junctions with mean CPM >= 10 in any control group are kept in the control
+# matrix: they are evaluated below, fail the max control CPM criterion, and so
+# make their sample-boundary pairs non-specific.
 
 if (anyDuplicated(ctrl_junction_mat$junction) ||
     anyDuplicated(ctrl_sd_mat$junction)) {
@@ -179,7 +328,7 @@ for (j in seq_along(cpm_cols)) {
 }
 
 print("Filtering PBTA junctions...")
-# PBTA rows whose junction passed the control mean CPM filter.
+# PBTA rows whose junction has control values.
 sub_rows <- which(!is.na(ctrl_mean_idx)[jc_code])
 
 # Tumor-enriched calculations are run in ~10M-row chunks. Whole splice
@@ -232,7 +381,8 @@ for (i in seq_along(row_chunk_idx)) {
   min_cpm_fc <- junction_cpm / (max_control_cpm + 1e-5)
 
   # Junction enriched relative to all ref groups (FC & SNR > 5), ref groups do
-  # not have mean cpm > 10. Rows with a missing criterion are non-specific.
+  # not have mean cpm >= 10. Rows failing or missing a criterion are
+  # non-specific.
   is_te <- (min_cpm_fc > 5 & min_control_snr > 5 & max_control_cpm < 10) %in% TRUE
 
   # Drop tumor-enriched rows whose sample-boundary pair is non-specific for
@@ -262,56 +412,27 @@ rm(row_chunk_idx)
 # merge into single df
 merged_enr_jc_df <- bind_rows(enr_jc_list)
 
-#### extraction of junctions not found in controls
+#### junctions not found in controls (rMATS-only controls)
 
-# Boundaries of PBTA junctions present in the control matrices.
-jc_in_ctrl <- jc_levels %in% ctrl_sd_mat$junction
-ctrl_boundaries <- unique(jc_boundary[jc_in_ctrl])
+# With STAR-derived control CPMs (the default), every tumor-specific candidate
+# was compared against controls above, so none remain here. Without them
+# (STAR_ONLY_CTRL_DIR empty), candidates observed in the control STAR SJ data
+# (matched above) are removed, and the rest are kept without a control
+# comparison as `No ctrl expr`. No prevalence or splice-site annotation
+# requirement is applied.
+if (nzchar(star_only_ctrl_dir)) {
+  ts_junctions <- ts_junctions[0, ]
+} else {
+  print(glue::glue(
+    "Removing {dplyr::n_distinct(control_sj_matches$junction)} tumor-specific ",
+    "junction(s) with unique reads in a reference sample in the control ",
+    "SJ file."
+  ))
+  ts_junctions <- ts_junctions %>%
+    dplyr::filter(!junction %in% control_sj_matches$junction)
+}
 
-# get junctions not in controls
-# Exclude retained introns, represented as zero-length junctions whose two
-# splice boundaries are identical (fields 3 and 4).
-ts_candidate <- which(!jc_in_ctrl)
-ts_fields <- stringr::str_split_fixed(jc_levels[ts_candidate], ":|-|_", 5)
-ts_junctions <- tibble(
-  junction = jc_levels[ts_candidate],
-  chr = ts_fields[, 1],
-  up_coord = ts_fields[, 3],
-  down_coord = ts_fields[, 4],
-  boundary = jc_boundary[ts_candidate]
-) %>%
-  dplyr::filter(up_coord != down_coord,
-                !boundary %in% ctrl_boundaries)
-rm(ts_fields)
-
-# Remove junctions that were absent from the rMATS control matrices but are
-# observed in the independent control STAR SJ data.  Save the matched pairs
-# for auditability before excluding them from the tumor-specific set.
-control_sj_matches <- find_control_sj_matches(ts_junctions$junction,
-                                              control_sj_file)
-
-print(glue::glue(
-  "Removing {dplyr::n_distinct(control_sj_matches$junction)} tumor-specific ",
-  "junction(s) observed in the control SJ file."
-))
-ts_junctions <- ts_junctions %>%
-  dplyr::filter(!junction %in% control_sj_matches$junction)
-
-# get ts junction counts: distinct samples per junction, computed in a single
-# pass over integer junction-sample keys.
-is_ts_jc <- jc_levels %in% ts_junctions$junction
-ts_rows <- which(is_ts_jc[jc_code])
-ts_pair_keys <- unique((jc_code[ts_rows] - 1) * n_sample_levels + (sample_code[ts_rows] - 1))
-n_samples_by_jc <- tabulate(ts_pair_keys %/% n_sample_levels + 1,
-                            nbins = length(jc_levels))
-rm(ts_rows, ts_pair_keys)
-
-# Retain tumor-specific junctions present in <25% of the currently surveyed
-# cohort. No splice-site annotation requirement is applied.
-final_ts_idx <- match(ts_junctions$junction, jc_levels)
-final_ts_idx <- final_ts_idx[n_samples_by_jc[final_ts_idx] < novel_junction_sample_cutoff]
-is_final_ts_jc <- rep(FALSE, length(jc_levels))
-is_final_ts_jc[final_ts_idx] <- TRUE
+is_final_ts_jc <- jc_levels %in% ts_junctions$junction
 na_ctrl_rows <- which(is_final_ts_jc[jc_code])
 
 tejs_na_ctrl <- tibble(

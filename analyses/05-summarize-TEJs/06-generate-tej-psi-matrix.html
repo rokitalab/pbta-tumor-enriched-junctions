@@ -1640,19 +1640,23 @@ objectives</a></li>
 <ul>
 <li>Obtains differential splice event associated with each TEJ</li>
 <li>Loads cohort-filtered PBTA rMATS parquet files (from
-<code>02-pbta-junction-processing</code>) to obtain PSIs (IncLevel1
-values) for each TEJ-associated splice event</li>
+<code>02-pbta-junction-processing</code>) to obtain PSIs for each
+TEJ-associated splice event: rMATS IncLevel1 for SE and RI events, and
+long / (long + short) from the rMATS junction counts for A3SS and A5SS
+events, matching <code>04-tej-differential-splicing</code> and the
+control PSIs (set <code>TUMOR_PSI_JUNCTION_ONLY=FALSE</code> to use
+IncLevel1)</li>
 <li>Merges PSIs and generates PSI matrix</li>
 </ul>
 <p>load necessary packages</p>
 <pre class="r"><code>library(tidyverse)</code></pre>
-<pre><code>## ── Attaching core tidyverse packages ──────────────────────────────────────────────── tidyverse 2.0.0 ──
+<pre><code>## ── Attaching core tidyverse packages ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── tidyverse 2.0.0 ──
 ## ✔ dplyr     1.1.4     ✔ readr     2.1.5
 ## ✔ forcats   1.0.0     ✔ stringr   1.5.1
 ## ✔ ggplot2   3.5.1     ✔ tibble    3.2.1
 ## ✔ lubridate 1.9.3     ✔ tidyr     1.3.1
 ## ✔ purrr     1.0.2     
-## ── Conflicts ────────────────────────────────────────────────────────────────── tidyverse_conflicts() ──
+## ── Conflicts ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── tidyverse_conflicts() ──
 ## ✖ dplyr::filter() masks stats::filter()
 ## ✖ dplyr::lag()    masks stats::lag()
 ## ℹ Use the conflicted package (&lt;http://conflicted.r-lib.org/&gt;) to force all conflicts to become errors</code></pre>
@@ -1685,7 +1689,11 @@ results_dir &lt;- file.path(analysis_dir, &quot;results&quot;)
 plot_dir &lt;- file.path(analysis_dir, &quot;plots&quot;)
 
 source(file.path(root_dir, &quot;figures&quot;,
-                 &quot;theme_for_plots.R&quot;))</code></pre>
+                 &quot;theme_for_plots.R&quot;))
+
+# junction-only A3SS/A5SS PSI, as in 04-tej-differential-splicing
+tumor_psi_junction_only &lt;- isTRUE(as.logical(Sys.getenv(&quot;TUMOR_PSI_JUNCTION_ONLY&quot;,
+                                                        unset = &quot;TRUE&quot;)))</code></pre>
 <p>Set file paths</p>
 <pre class="r"><code>tej_file &lt;- file.path(results_dir,
                       &quot;recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated-domain-updated.tsv.gz&quot;)
@@ -1708,8 +1716,8 @@ cohort_hist_file &lt;- file.path(root_dir,
                               &quot;cohort-histologies.tsv&quot;)</code></pre>
 <p>Wrangle data</p>
 <pre class="r"><code>tej_df &lt;- read_tsv(tej_file)</code></pre>
-<pre><code>## Rows: 897763 Columns: 68
-## ── Column specification ────────────────────────────────────────────────────────────────────────────────
+<pre><code>## Rows: 663610 Columns: 68
+## ── Column specification ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
 ## chr (37): Kids_First_Biospecimen_ID, junction, chr, strand, gene_symbol, gen...
 ## dbl (31): junction_cpm, gene_tpm, junction_count, min_cpm_fc_all, min_cpm_sn...
@@ -1718,7 +1726,7 @@ cohort_hist_file &lt;- file.path(root_dir,
 ## ℹ Specify the column types or set `show_col_types = FALSE` to quiet this message.</code></pre>
 <pre class="r"><code>cohort_hist &lt;- read_tsv(cohort_hist_file)</code></pre>
 <pre><code>## Rows: 1962 Columns: 37
-## ── Column specification ────────────────────────────────────────────────────────────────────────────────
+## ── Column specification ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
 ## chr (36): Kids_First_Biospecimen_ID, Kids_First_Participant_ID, cohort, sub_...
 ## dbl  (1): age_at_diagnosis_days
@@ -1731,11 +1739,11 @@ cohort_hist_file &lt;- file.path(root_dir,
   dplyr::count(junction, splice_id, consensus_jc_event_type) %&gt;%
   dplyr::arrange(desc(n)) %&gt;%
   distinct(junction, .keep_all = TRUE)</code></pre>
-<pre><code>## Rows: 2532871 Columns: 11
-## ── Column specification ────────────────────────────────────────────────────────────────────────────────
+<pre><code>## Rows: 1976850 Columns: 9
+## ── Column specification ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ## Delimiter: &quot;\t&quot;
-## chr (8): id, sample_id, junction, splice_id, event_type_sample, type, consen...
-## dbl (3): psi, mean_dpsi, deviation
+## chr (7): id, sample_id, junction, splice_id, event_type_sample, consensus_jc...
+## dbl (2): psi, mean_dpsi
 ## 
 ## ℹ Use `spec()` to retrieve the full column specification for this data.
 ## ℹ Specify the column types or set `show_col_types = FALSE` to quiet this message.</code></pre>
@@ -1753,15 +1761,34 @@ key_chrs &lt;- unique(key_coords$chr)
 key_ends &lt;- unique(as.numeric(key_coords$end))
 cohort_ids &lt;- unique(cohort_hist$Kids_First_Biospecimen_ID)
 
-# read only needed columns, and rows that may belong to a TEJ splice event
+# read only needed columns, and rows that may belong to a TEJ splice event.
+# A3SS/A5SS PSI is long / (long + short) from the rMATS junction counts (NA
+# without junction reads) unless TUMOR_PSI_JUNCTION_ONLY=FALSE.
 read_cohort_rmats &lt;- function(event, coord_cols, end_col) {
-  arrow::open_dataset(file.path(cohort_rmats_dir,
-                                glue::glue(&quot;pbta-cohort-filtered-rmats_{event}.parquet&quot;))) %&gt;%
+  junction_only &lt;- tumor_psi_junction_only &amp;&amp; event %in% c(&quot;A3SS&quot;, &quot;A5SS&quot;)
+  psi_cols &lt;- if (junction_only) {
+    c(&quot;long_to_flanking_count&quot;, &quot;short_to_flanking_count&quot;)
+  } else {
+    &quot;IncLevel1&quot;
+  }
+  df &lt;- arrow::open_dataset(file.path(cohort_rmats_dir,
+                                      glue::glue(&quot;pbta-cohort-filtered-rmats_{event}.parquet&quot;))) %&gt;%
     dplyr::filter(chr %in% key_chrs,
                   as.numeric(.data[[end_col]]) %in% key_ends,
                   sample_id %in% cohort_ids) %&gt;%
-    dplyr::select(all_of(c(&quot;sample_id&quot;, coord_cols, &quot;IncLevel1&quot;))) %&gt;%
+    dplyr::select(all_of(c(&quot;sample_id&quot;, coord_cols, psi_cols))) %&gt;%
     dplyr::collect()
+  if (junction_only) {
+    df &lt;- df %&gt;%
+      dplyr::mutate(
+        IncLevel1 = dplyr::if_else(long_to_flanking_count + short_to_flanking_count &gt; 0,
+                                   long_to_flanking_count /
+                                     (long_to_flanking_count + short_to_flanking_count),
+                                   NA_real_)
+      ) %&gt;%
+      dplyr::select(-long_to_flanking_count, -short_to_flanking_count)
+  }
+  df
 }
 
 a5ss_splice_event_df &lt;- read_cohort_rmats(&quot;A5SS&quot;,

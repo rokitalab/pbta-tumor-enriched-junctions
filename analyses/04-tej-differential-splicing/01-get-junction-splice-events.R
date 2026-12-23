@@ -8,6 +8,8 @@
 # - Loads cohort-filtered PBTA rMATS parquet files (written by
 #   02-pbta-junction-processing/01-get-junction-counts.R) and generates splice
 #   event IDs
+# - Uses junction-only A3SS/A5SS PSI, long / (long + short), matching the
+#   control PSIs (TUMOR_PSI_JUNCTION_ONLY=FALSE uses rMATS IncLevel1)
 # - Filter splice events for those utilizing any TESJ
 # - Saves to output
 
@@ -20,10 +22,22 @@ library(data.table)
 root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 analysis_dir <- file.path(root_dir, "analyses", "04-tej-differential-splicing")
-results_dir <- file.path(analysis_dir, "results")
+# DS_RESULTS_DIR redirects outputs and TEJ_RESULTS_DIR the 03-classify-tejs
+# inputs (e.g. for a test run)
+results_dir <- Sys.getenv("DS_RESULTS_DIR",
+                          unset = file.path(analysis_dir, "results"))
+tej_results_dir <- Sys.getenv("TEJ_RESULTS_DIR",
+                              unset = file.path(root_dir, "analyses",
+                                                "03-classify-tejs", "results"))
+
+# A3SS/A5SS tumor PSI is long / (long + short) from the rMATS junction counts,
+# the definition of the control PSIs (01-ctrl-rmats-processing,
+# CTRL_PSI_JUNCTION_ONLY); TUMOR_PSI_JUNCTION_ONLY=FALSE uses rMATS IncLevel1
+tumor_psi_junction_only <- isTRUE(as.logical(Sys.getenv("TUMOR_PSI_JUNCTION_ONLY",
+                                                        unset = "TRUE")))
 
 if (!dir.exists(results_dir)) {
-  dir.create(results_dir)
+  dir.create(results_dir, recursive = TRUE)
 }
 
 source(file.path(analysis_dir, "util", "rmats-processing-functions.R"))
@@ -42,9 +56,7 @@ a3ss_file <- file.path(cohort_rmats_dir,
 a5ss_file <- file.path(cohort_rmats_dir,
                        "pbta-cohort-filtered-rmats_A5SS.parquet")
 
-enr_jc_file <- file.path(root_dir, "analyses",
-                         "03-classify-tejs",
-                         "results",
+enr_jc_file <- file.path(tej_results_dir,
                          "tumor-enriched-oncofetal-splice-junctions-domain-expr-annotated.tsv.gz")
 
 # Wrangle data; only sample, junction, and gene columns are needed
@@ -66,12 +78,29 @@ for (event in names(file_list)){
   print(glue::glue("loading {event} rmats..."))
   # read only needed columns and rows for TEJ genes with non-NA PSI
   tej_genes <- unique(enr_jc_df$gene_symbol)
-  rmats <- open_dataset(file_list[[event]]) %>%
-    dplyr::filter(geneSymbol %in% tej_genes, !is.na(IncLevel1)) %>%
-    dplyr::select(all_of(c("sample_id", "geneSymbol",
-                           event_coord_cols[[event]], "IncLevel1"))) %>%
-    collect() %>%
-    as.data.table()
+  if (tumor_psi_junction_only && event %in% c("A3SS", "A5SS")) {
+    # junction-only PSI, long / (long + short), from the rMATS junction counts
+    # (rMATS IncLevel1 also counts unspliced reads across the short
+    # exon's splice site). Records with no junction reads are dropped.
+    print(glue::glue("using junction-only {event} tumor PSI..."))
+    rmats <- open_dataset(file_list[[event]]) %>%
+      dplyr::filter(geneSymbol %in% tej_genes,
+                    long_to_flanking_count + short_to_flanking_count > 0) %>%
+      dplyr::select(all_of(c("sample_id", "geneSymbol", event_coord_cols[[event]],
+                             "long_to_flanking_count", "short_to_flanking_count"))) %>%
+      collect() %>%
+      as.data.table()
+    rmats[, IncLevel1 := long_to_flanking_count /
+            (long_to_flanking_count + short_to_flanking_count)]
+    rmats[, c("long_to_flanking_count", "short_to_flanking_count") := NULL]
+  } else {
+    rmats <- open_dataset(file_list[[event]]) %>%
+      dplyr::filter(geneSymbol %in% tej_genes, !is.na(IncLevel1)) %>%
+      dplyr::select(all_of(c("sample_id", "geneSymbol",
+                             event_coord_cols[[event]], "IncLevel1"))) %>%
+      collect() %>%
+      as.data.table()
+  }
 
   # Extract splice events using a TESJ in the same sample
   print(glue::glue("extracting {event} TESJ splice events..."))

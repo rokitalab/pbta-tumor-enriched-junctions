@@ -1,19 +1,22 @@
 #!/bin/sh
 
-# Identify primary and recurrent TEJs in PBTA and generate summary plots
+# Identify primary and recurrent TEJs in PBTA, test recurrent TEJs for RNA
+# library (poly-A vs. total RNA) bias, and generate summary plots
 R -e "rmarkdown::render('01-summary.Rmd')"
 
-# Identify primary and recurrent TEJs in PBTA and generate summary plots
+# Annotate TEJs to transcript isoforms, exons and introns, and plot TEJs by
+# splice site (junction) status
 R -e "rmarkdown::render('02-splice-site-annotation.Rmd')"
 
-# Create PBTA cpm matrix
+# Create PBTA recurrent TEJ CPM matrices (raw and ComBat-corrected)
 Rscript --vanilla 03-create-recurrent-tej-cpm-matrix.R
 
-# Create PBTA cpm matrix
+# Create control cohort recurrent TEJ CPM matrix
 Rscript --vanilla 04-create-control-tej-cpm-matrix.R
 
-# summarize TEJ functional consequences
+# Summarize TEJ functional consequences (Pfam and extracellular domains) and
+# plot recurrent extracellular-domain TEJs by gene
 R -e "rmarkdown::render('05-tej-functional-summary.Rmd')"
 
-# generate TEJ splice event PSI matrix
+# Generate recurrent TEJ-associated splice event PSI matrix
 R -e "rmarkdown::render('06-generate-tej-psi-matrix.Rmd')"

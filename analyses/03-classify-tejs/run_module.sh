@@ -1,5 +1,8 @@
 #!/bin/sh
 
+# STAR-derived control CPMs for PBTA junctions absent from the control matrices
+Rscript --vanilla 00-make-star-only-ctrl-matrices.R
+
 # identify tumor-enriched junctions and classify oncofetal junctions
 Rscript --vanilla 01-classify-tumor-enriched-junctions.R
 Rscript --vanilla 02-classify-oncofetal-junctions.R

@@ -21,9 +21,9 @@ bash run_module.sh
 * `01-summary.Rmd`: Identify primary & recurrent TEJs in PBTA, and generate summary plots 
 * `02-splice-site-annotation.Rmd`: Annotate all TEJs to transcript isoforms, exons, and introns when annotation exists. For TEJs rMATS assigns to several comma-separated genes, the annotation uses the gene with the highest mean TPM across the PBTA samples in which the TEJ is detected; the output `gene_symbol` is that gene and `gene_symbol_all` keeps the original rMATS symbols
 * `03-create-recurrent-tej-cpm-matrix.R`: create PBTA TEJ CPM matrix
-* `04-create-control-tej-cpm-matrix.R`: create control cohort TEJ CPM matrix, using control samples defined in `../00-create-cohort-histologies/results/control-cohort-histologies.tsv`. Reads the cohort-filtered control rMATS parquet files written by `01-ctrl-rmats-processing` (`results/ctrl-cohort-filtered-rmats/`), so module 01 must be run first
+* `04-create-control-tej-cpm-matrix.R`: create control cohort TEJ CPM matrix, using control samples defined in `../00-create-cohort-histologies/results/control-cohort-histologies.tsv`. Reads the cohort-filtered control rMATS parquet files written by `01-ctrl-rmats-processing` (`results/ctrl-cohort-filtered-rmats/`), so module 01 must be run first. Values rMATS did not report are filled from STAR unique junction reads (`../../data/SJ.merged.control-cohort.tsv.gz`), using module 01's fill function and per-sample scale factors (`results/star-fill-diagnostics/`); samples with no STAR reads get 0. Every recurrent TEJ has a row. Retained-intron TEJs cannot be filled from STAR and are `NA` where rMATS reported no value. Set `CTRL_CPM_STAR_FILL=FALSE` for an rMATS-only matrix
 * `05-tej-functional-summary.Rmd`: assess number of TEJs associated with protein pfam and extracellular domains. 
-* `06-generate-tej-psi-matrix.Rmd`: extract PSIs for all TEJ-associated splice events and save as matrix. 
+* `06-generate-tej-psi-matrix.Rmd`: extract PSIs for all TEJ-associated splice events and save as matrix. A3SS/A5SS PSIs are long / (long + short) from the rMATS junction counts, as in `04-tej-differential-splicing`. 
 
 
 ## Directory structure
@@ -38,46 +38,50 @@ bash run_module.sh
 ├── 05-tej-functional-summary.Rmd
 ├── 05-tej-functional-summary.nb.html
 ├── 06-generate-tej-psi-matrix.Rmd
-├── 06-generate-tej-psi-matrix.nb.html
+├── 06-generate-tej-psi-matrix.html
 ├── README.md
+├── input
+│   └── uniprotkb_organism_id_9606_AND_reviewed_2025_06_18.txt
 ├── plots
-│   ├── ATRT-recurrent-ec-tejs-by-gene.pdf
-│   ├── CNSemb-recurrent-ec-tejs-by-gene.pdf
-│   ├── CPT-recurrent-ec-tejs-by-gene.pdf
-│   ├── CRANIO-recurrent-ec-tejs-by-gene.pdf
-│   ├── DMG-recurrent-ec-tejs-by-gene.pdf
-│   ├── EPN-recurrent-ec-tejs-by-gene.pdf
-│   ├── GCT-recurrent-ec-tejs-by-gene.pdf
-│   ├── GNT-recurrent-ec-tejs-by-gene.pdf
-│   ├── HGG-recurrent-ec-tejs-by-gene.pdf
-│   ├── LGG-recurrent-ec-tejs-by-gene.pdf
-│   ├── MB-recurrent-ec-tejs-by-gene.pdf
-│   ├── MES-recurrent-ec-tejs-by-gene.pdf
-│   ├── MNG-recurrent-ec-tejs-by-gene.pdf
-│   ├── NFP-recurrent-ec-tejs-by-gene.pdf
-│   ├── NNT-recurrent-ec-tejs-by-gene.pdf
-│   ├── OLIGO-recurrent-ec-tejs-by-gene.pdf
-│   ├── Other-recurrent-ec-tejs-by-gene.pdf
-│   ├── SWN-recurrent-ec-tejs-by-gene.pdf
-│   ├── atrt-hgg-recurrent-ec-tejs-by-gene.pdf
-│   ├── recurrent-tej-n-by-sample-hist.pdf
-│   ├── tej-by-specificity-hist-barplot.pdf
-│   ├── tej-n-by-consequence.pdf
-│   ├── tej-n-by-hist-barplot.pdf
-│   ├── tejs-by-event-type-hist-barplot.pdf
-│   ├── tejs-by-junction-status-hist-barplot.pdf
-│   └── total-tej-n-by-sample-hist.pdf
+│   ├── ATRT-recurrent-ec-tejs-by-gene.pdf
+│   ├── CNSemb-recurrent-ec-tejs-by-gene.pdf
+│   ├── CPT-recurrent-ec-tejs-by-gene.pdf
+│   ├── CRANIO-recurrent-ec-tejs-by-gene.pdf
+│   ├── DMG-recurrent-ec-tejs-by-gene.pdf
+│   ├── EPN-recurrent-ec-tejs-by-gene.pdf
+│   ├── GCT-recurrent-ec-tejs-by-gene.pdf
+│   ├── GNT-recurrent-ec-tejs-by-gene.pdf
+│   ├── HGG-recurrent-ec-tejs-by-gene.pdf
+│   ├── LGG-recurrent-ec-tejs-by-gene.pdf
+│   ├── MB-recurrent-ec-tejs-by-gene.pdf
+│   ├── MES-recurrent-ec-tejs-by-gene.pdf
+│   ├── MNG-recurrent-ec-tejs-by-gene.pdf
+│   ├── NFP-recurrent-ec-tejs-by-gene.pdf
+│   ├── NNT-recurrent-ec-tejs-by-gene.pdf
+│   ├── OLIGO-recurrent-ec-tejs-by-gene.pdf
+│   ├── PB-recurrent-ec-tejs-by-gene.pdf
+│   ├── Rare-recurrent-ec-tejs-by-gene.pdf
+│   ├── SWN-recurrent-ec-tejs-by-gene.pdf
+│   ├── atrt-hgg-recurrent-ec-tejs-by-gene.pdf
+│   ├── recurrent-tej-n-by-sample-hist.pdf
+│   ├── recurrent-tej-rna-library-bias.pdf
+│   ├── tej-by-specificity-hist-barplot.pdf
+│   ├── tej-n-by-consequence.pdf
+│   ├── tej-n-by-hist-barplot.pdf
+│   ├── tejs-by-event-type-hist-barplot.pdf
+│   ├── tejs-by-junction-status-hist-barplot.pdf
+│   └── total-tej-n-by-sample-hist.pdf
 ├── results
-│   ├── all-tumor-enriched-oncofetal-splice-junctions-annotated.tsv.gz
-│   ├── recurrent-primary-tej-associated-splice-events.tsv
-│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.parquet
-│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated-domain-updated.tsv.gz
-│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated.tsv.gz
-│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions.tsv.gz
-│   ├── tumor-enriched-oncofetal-splice-junction-cpm-ctrls.parquet
-│   ├── tumor-enriched-oncofetal-splice-junction-cpm-combat-corrected.parquet
-│   ├── tumor-enriched-oncofetal-splice-junction-cpm.parquet
-│   └── tumor-enriched-oncofetal-splice-junctions-cohort-filtered.tsv.gz
+│   ├── recurrent-primary-tej-associated-splice-events.tsv
+│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.parquet
+│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated-domain-updated.tsv.gz
+│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated.tsv.gz
+│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions.tsv.gz
+│   ├── recurrent-tej-rna-library-bias.tsv.gz
+│   ├── tumor-enriched-oncofetal-splice-junction-cpm-combat-corrected.parquet
+│   ├── tumor-enriched-oncofetal-splice-junction-cpm-ctrls.parquet
+│   ├── tumor-enriched-oncofetal-splice-junction-cpm.parquet
+│   └── tumor-enriched-oncofetal-splice-junctions-cohort-filtered.tsv.gz
 ├── run_module.sh
 └── util
     ├── annotation_functions.R

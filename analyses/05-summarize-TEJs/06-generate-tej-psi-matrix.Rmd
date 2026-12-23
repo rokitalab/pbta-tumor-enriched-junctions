@@ -15,7 +15,7 @@ params:
 
 ### Script objectives
 * Obtains differential splice event associated with each TEJ 
-* Loads cohort-filtered PBTA rMATS parquet files (from `02-pbta-junction-processing`) to obtain PSIs (IncLevel1 values) for each TEJ-associated splice event
+* Loads cohort-filtered PBTA rMATS parquet files (from `02-pbta-junction-processing`) to obtain PSIs for each TEJ-associated splice event: rMATS IncLevel1 for SE and RI events, and long / (long + short) from the rMATS junction counts for A3SS and A5SS events, matching `04-tej-differential-splicing` and the control PSIs (set `TUMOR_PSI_JUNCTION_ONLY=FALSE` to use IncLevel1)
 * Merges PSIs and generates PSI matrix  
 
 load necessary packages
@@ -39,6 +39,10 @@ plot_dir <- file.path(analysis_dir, "plots")
 
 source(file.path(root_dir, "figures",
                  "theme_for_plots.R"))
+
+# junction-only A3SS/A5SS PSI, as in 04-tej-differential-splicing
+tumor_psi_junction_only <- isTRUE(as.logical(Sys.getenv("TUMOR_PSI_JUNCTION_ONLY",
+                                                        unset = "TRUE")))
 ```
 
 Set file paths
@@ -92,15 +96,34 @@ key_chrs <- unique(key_coords$chr)
 key_ends <- unique(as.numeric(key_coords$end))
 cohort_ids <- unique(cohort_hist$Kids_First_Biospecimen_ID)
 
-# read only needed columns, and rows that may belong to a TEJ splice event
+# read only needed columns, and rows that may belong to a TEJ splice event.
+# A3SS/A5SS PSI is long / (long + short) from the rMATS junction counts (NA
+# without junction reads) unless TUMOR_PSI_JUNCTION_ONLY=FALSE.
 read_cohort_rmats <- function(event, coord_cols, end_col) {
-  arrow::open_dataset(file.path(cohort_rmats_dir,
-                                glue::glue("pbta-cohort-filtered-rmats_{event}.parquet"))) %>%
+  junction_only <- tumor_psi_junction_only && event %in% c("A3SS", "A5SS")
+  psi_cols <- if (junction_only) {
+    c("long_to_flanking_count", "short_to_flanking_count")
+  } else {
+    "IncLevel1"
+  }
+  df <- arrow::open_dataset(file.path(cohort_rmats_dir,
+                                      glue::glue("pbta-cohort-filtered-rmats_{event}.parquet"))) %>%
     dplyr::filter(chr %in% key_chrs,
                   as.numeric(.data[[end_col]]) %in% key_ends,
                   sample_id %in% cohort_ids) %>%
-    dplyr::select(all_of(c("sample_id", coord_cols, "IncLevel1"))) %>%
+    dplyr::select(all_of(c("sample_id", coord_cols, psi_cols))) %>%
     dplyr::collect()
+  if (junction_only) {
+    df <- df %>%
+      dplyr::mutate(
+        IncLevel1 = dplyr::if_else(long_to_flanking_count + short_to_flanking_count > 0,
+                                   long_to_flanking_count /
+                                     (long_to_flanking_count + short_to_flanking_count),
+                                   NA_real_)
+      ) %>%
+      dplyr::select(-long_to_flanking_count, -short_to_flanking_count)
+  }
+  df
 }
 
 a5ss_splice_event_df <- read_cohort_rmats("A5SS",

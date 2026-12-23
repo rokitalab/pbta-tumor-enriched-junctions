@@ -15,30 +15,38 @@ Scripts are run in numerical order; each uses results from the one before it. Re
 
 ## Tumor-enriched junction classification strategy
 
+### 0. STAR-derived control CPMs for junctions absent from the control matrices (`00-make-star-only-ctrl-matrices.R`)
+
+The control junction CPM matrices from `01-ctrl-rmats-processing` only hold junctions that rMATS reported in at least one sample of the cohort. For each control matrix used below (GTEx brain, postnatal Evo-Devo collapsed and by stage, prenatal Evo-Devo week bins, pediatric brain), every PBTA junction missing from that matrix gets a row of group CPMs from STAR unique reads (`SJ.merged.control-cohort.tsv.gz`) of the matrix's reference samples: `CPM = STAR unique reads / rMATS used_read_count * 1e6 * star_scale`, with the per-sample `star_scale` estimated by the STAR CPM fill in `01-ctrl-rmats-processing` (`results/star-fill-diagnostics/`). Samples without STAR reads count as 0, and group values are means (medians for the prenatal week bins), as in `01-ctrl-rmats-processing`. Retained-intron junctions have no STAR intron and get no rows. Output is written to `results/star-only-ctrl-matrices/`.
+
+Steps 1 and 3 use these rows (set `STAR_ONLY_CTRL_DIR=` to an empty value to run with rMATS-only controls):
+- cells of junctions missing from only some control matrices are filled with the STAR-derived values;
+- every tumor-specific candidate (see step 2) is compared with its STAR-derived control CPMs like any other junction (CPM 0 where no reference sample has STAR reads); and
+- STAR-derived Evo-Devo rows are added for tumor-enriched junctions missing from the Evo-Devo matrices.
+
 Junction names have the form `chr:upstreamExonStart-upstreamExonEnd_downstreamExonStart-downstreamExonEnd`. The **boundary** of a junction is the intron it spans, `upstreamExonEnd_downstreamExonStart`; junctions in the same sample that share a boundary are evaluated together below.
 
 ### 1. Compare PBTA junctions with normal-brain references (`01-classify-tumor-enriched-junctions.R`)
 
 Reference groups are GTEx brain, postnatal Evo-Devo brain (collapsed to forebrain and hindbrain groups), and normal pediatric brain.
 
-- A junction is eligible for this comparison only when its mean CPM is below 10 in every reference group (junctions with mean CPM >= 10 in any group are dropped).
 - For each PBTA sample and junction, calculate:
   - fold change (`min_cpm_fc_all`) relative to the highest reference-group mean CPM (a pseudocount of 1e-5 is added to the denominator);
-  - the minimum signal-to-noise ratio (`min_cpm_snr_all`) across reference groups, where SNR is `(tumor CPM − reference mean CPM) / reference CPM SD`. Reference groups with an undefined SD (e.g. a single sample) are skipped; if no SNR can be computed, the SNR is missing and the junction is not called.
-- A junction is called **tumor-enriched** in a sample when its fold change is greater than 5 and its minimum SNR is greater than 5.
-- A call is retained only when no junction sharing the same boundary (intron) is classified as non-specific in the same sample.
+  - the minimum signal-to-noise ratio (`min_cpm_snr_all`) across reference groups, where SNR is `(tumor CPM − reference mean CPM) / reference CPM SD`. Reference groups with an undefined SD (e.g. a single sample) are skipped; if no SNR can be computed, the SNR is missing and the junction is not called. A group with SD 0 (e.g. no reads in any sample) gives an SNR of `Inf`.
+- A junction is called **tumor-enriched** in a sample when its fold change is greater than 5, its minimum SNR is greater than 5, and its mean CPM is below 10 in every reference group.
+- A call is retained only when no junction sharing the same boundary (intron) is classified as non-specific in the same sample. Every junction with reference values counts, including junctions with reference mean CPM >= 10 and junctions with no computable SNR, so a boundary is called only when every junction on it in that sample is enriched.
 
 Sample-level calls from this comparison are labeled `criteria` = `enriched expr vs. ctrls`.
 
 ### 2. Junctions absent from the reference matrices
 
-Junctions that are not found in any reference matrix are also classified as tumor-enriched (`criteria` = `No ctrl expr`) when all of the following hold:
+Tumor-specific candidates are junctions missing from every reference matrix that:
 
-- the junction is not a zero-length retained-intron junction (identical upstream and downstream boundary coordinates);
-- its boundary is not shared with any junction present in the reference matrices; and
-- it occurs in fewer than 25% of the PBTA samples surveyed.
+- are not zero-length retained-intron junctions (identical upstream and downstream boundary coordinates).
 
-Before this classification, these candidates are cross-checked against the control STAR junction file (`SJ.merged.control-cohort.tsv.gz`) and excluded when chromosome and intron coordinates match exactly: the STAR intron start is the upstream exon boundary plus one, and the intron end is the downstream exon boundary minus one (see `util/other-functions.R`).
+Candidates that share a boundary with a junction in the reference matrices are included, so they are evaluated and take part in the boundary check of step 1. There is no PBTA prevalence requirement. With the STAR-derived control CPMs from step 0 (the default), every candidate is evaluated with the step 1 criteria, so all calls carry `criteria` = `enriched expr vs. ctrls` and non-missing control metrics. A candidate with no STAR reads in any reference sample has reference mean and SD 0: its fold change is `tumor CPM / 1e-5` and its SNR is `Inf`.
+
+Candidates are also cross-checked against the control STAR junction file (`SJ.merged.control-cohort.tsv.gz`): a candidate matches when chromosome and intron coordinates match exactly and the matching STAR row is from a sample in one of the reference cohorts above (GTEx brain, postnatal Evo-Devo and normal pediatric brain, from `00-create-cohort-histologies/results/control-cohort-histologies.tsv`) with at least one unique read (`unique_reads > 0`). STAR rows supported only by multi-mapped reads, and rows from other samples (prenatal Evo-Devo, brain cell types, or samples not in the control cohort histologies), are ignored. The STAR intron start is the upstream exon boundary plus one, and the intron end is the downstream exon boundary minus one (see `util/other-functions.R`). The matched candidates are written to `results/control-sj-matched-junctions.tsv.gz`. With rMATS-only controls (`STAR_ONLY_CTRL_DIR=` empty), candidates sharing a boundary with a reference junction and matched candidates are excluded and the remaining candidates are kept as tumor-enriched without a control comparison (`criteria` = `No ctrl expr`, control metrics missing).
 
 ### 3. Classify tumor-enriched junctions as oncofetal (`02-classify-oncofetal-junctions.R`)
 
@@ -62,6 +70,7 @@ The oncofetal call is made per junction using Evo-Devo only, so every sample car
 
 ## Folder content
 * `run_module.sh` shell script to run analysis
+* `00-make-star-only-ctrl-matrices.R` build STAR-derived control CPM matrices for PBTA junctions absent from the control rMATS matrices.
 * `01-classify-tumor-enriched-junctions.R` identify tumor-enriched junctions by comparing PBTA expression with normal control cohorts.
 * `02-classify-oncofetal-junctions.R` classify tumor-enriched junctions as oncofetal using prenatal versus postnatal Evo-Devo expression, and merge with junction annotations.
 * `03-uniprot-domain-annotation.sh` annotate junctions to UniProt topological domains.
@@ -74,6 +83,8 @@ The oncofetal call is made per junction using Evo-Devo only, so every sample car
 From other modules (`analyses/`):
 * `02-pbta-junction-processing/results/pbta-merged-norm-batch-corrected-junction-cts.parquet` batch-corrected PBTA junction CPMs.
 * `02-pbta-junction-processing/results/junction-annot.tsv.gz` PBTA splice-junction annotations.
+* `00-create-cohort-histologies/results/control-cohort-histologies.tsv` control cohort samples; the reference cohort samples' STAR junctions are used for the control STAR junction cross-check.
+* `01-ctrl-rmats-processing/results/star-fill-diagnostics/` per-sample STAR scale factors and `evodevo-brain-prenatal-week-binned-metadata.tsv` Evo-Devo groups, used by `00-make-star-only-ctrl-matrices.R`.
 * `01-ctrl-rmats-processing/results/` mean and SD junction CPM matrices (`-ct-mat.parquet` / `-sd-mat.parquet`) for:
   * GTEx (`gtex-brain-merged-norm-junction-*`);
   * postnatal Evo-Devo collapsed to forebrain/hindbrain (`evodevo-merged-postnatal-norm-junction-*`);
@@ -82,17 +93,19 @@ From other modules (`analyses/`):
   * prenatal Evo-Devo by region and week bin, mean only (`evodevo-merged-prenatal-week-binned-norm-junction-ct-mat.parquet`).
 
 From `data/` (see `download_data.sh`):
-* `SJ.merged.control-cohort.tsv.gz` normal brain STAR junction counts, used to exclude junctions observed in controls.
+* `SJ.merged.control-cohort.tsv.gz` normal brain STAR junction counts, used for STAR-derived control CPMs and the control STAR junction cross-check.
+* `histologies.tsv`, `ped-normal-brain-histologies.tsv` and `{gtex,evodevo,normal_ped_brain}_input_read_counts.tsv` control groups and rMATS input read counts for the STAR-derived control CPMs.
 * `gencode.v50.primary_assembly.annotation.gtf.gz` GENCODE v50 annotation, used by `03-uniprot-domain-annotation.sh` to restrict junctions to protein-coding CDS.
 * `unipLocExtra.hg38.col.txt`, `unipLocTransMemb.hg38.col.txt`, `unipLocCytopl.hg38.col.txt` UniProt topological domain coordinates.
 * `pbta_gene-expression-rsem-tpm-collapsed.rds` PBTA gene expression (TPM).
 
 ## Output files
-Columns of `tumor-enriched-oncofetal-splice-junctions.tsv.gz` include `junction`, `sample_id`, `junction_count`, `junction_cpm`, `boundary`, `criteria`, `junction_preference` (`Tumor-enriched` or `Oncofetal`), `min_cpm_fc_all`, `min_cpm_snr_all`, `max_mean_cpm_all` (missing for junctions absent from the references), `max_prenatal_min_cpm_fc`, `max_prenatal_min_cpm_snr`, `oncofetal_prenatal_group`, and junction annotation columns (`strand`, `chr`, `up_jc_start`, `up_jc_end`, `down_jc_start`, `down_jc_end`, `geneSymbol`).
+Columns of `tumor-enriched-oncofetal-splice-junctions.tsv.gz` include `junction`, `sample_id`, `junction_count`, `junction_cpm`, `boundary`, `criteria`, `junction_preference` (`Tumor-enriched` or `Oncofetal`), `min_cpm_fc_all`, `min_cpm_snr_all`, `max_mean_cpm_all` (missing only for `No ctrl expr` calls, which occur with rMATS-only controls), `max_prenatal_min_cpm_fc`, `max_prenatal_min_cpm_snr`, `oncofetal_prenatal_group`, and junction annotation columns (`strand`, `chr`, `up_jc_start`, `up_jc_end`, `down_jc_start`, `down_jc_end`, `geneSymbol`).
 
 ## Directory structure
 ```
 .
+├── 00-make-star-only-ctrl-matrices.R
 ├── 01-classify-tumor-enriched-junctions.R
 ├── 02-classify-oncofetal-junctions.R
 ├── 03-uniprot-domain-annotation.sh
@@ -100,6 +113,8 @@ Columns of `tumor-enriched-oncofetal-splice-junctions.tsv.gz` include `junction`
 ├── 05-domain-expression-filtering.R
 ├── README.md
 ├── results
+│   ├── control-sj-matched-junctions.tsv.gz
+│   ├── star-only-ctrl-matrices/
 │   ├── tumor-enriched-junctions.parquet
 │   ├── tumor-enriched-oncofetal-splice-junctions.bed
 │   ├── tumor-enriched-oncofetal-splice-junctions-cds.bed
