@@ -17,6 +17,7 @@ params:
 * Obtains differential splice event associated with each TEJ 
 * Loads cohort-filtered PBTA rMATS parquet files (from `02-pbta-junction-processing`) to obtain PSIs for each TEJ-associated splice event: rMATS IncLevel1 for SE and RI events, and long / (long + short) from the rMATS junction counts for A3SS and A5SS events, matching `04-tej-differential-splicing` and the control PSIs (set `TUMOR_PSI_JUNCTION_ONLY=FALSE` to use IncLevel1)
 * Merges PSIs and generates PSI matrix  
+* Saves a second PSI matrix that also has the DepMap and CHLA cell lines. PSIs are not batch-corrected in either matrix  
 
 load necessary packages
 ```{r}
@@ -61,6 +62,16 @@ cohort_rmats_dir <- file.path(root_dir, "analyses",
                               "results",
                               "pbta-cohort-rmats")
 
+depmap_chla_rmats_dir <- file.path(root_dir, "analyses",
+                                   "02-pbta-junction-processing",
+                                   "results",
+                                   "depmap-chla-rmats")
+
+depmap_chla_meta_file <- file.path(root_dir, "analyses",
+                                   "02-pbta-junction-processing",
+                                   "results",
+                                   "depmap-chla-sample-metadata.tsv")
+
 cohort_hist_file <- file.path(root_dir, 
                               "analyses",
                               "00-create-cohort-histologies",
@@ -74,6 +85,9 @@ tej_df <- read_tsv(tej_file)
 
 cohort_hist <- read_tsv(cohort_hist_file)
 
+depmap_chla_ids <- read_tsv(depmap_chla_meta_file) %>%
+  pull(Bioassay_ID)
+
 tej_splice_event_key <- read_tsv(splice_event_file) %>%
   dplyr::filter(junction %in% tej_df$junction,
                 event_type_sample == consensus_jc_event_type) %>%
@@ -82,7 +96,7 @@ tej_splice_event_key <- read_tsv(splice_event_file) %>%
   distinct(junction, .keep_all = TRUE)
 ```
 
-Obtain splice event PSIs from each cohort-filtered PBTA rMATS file
+Obtain splice event PSIs from each cohort-filtered PBTA rMATS file, and the matching DepMap and CHLA file
 ```{r}
 # Every splice ID starts with "{chr}:{start}-{end}_", where {end} is the
 # event's longExonEnd/riExonEnd/exonEnd value written unchanged. Filtering on
@@ -106,11 +120,13 @@ read_cohort_rmats <- function(event, coord_cols, end_col) {
   } else {
     "IncLevel1"
   }
-  df <- arrow::open_dataset(file.path(cohort_rmats_dir,
-                                      glue::glue("pbta-cohort-filtered-rmats_{event}.parquet"))) %>%
+  df <- arrow::open_dataset(c(file.path(cohort_rmats_dir,
+                                        glue::glue("pbta-cohort-filtered-rmats_{event}.parquet")),
+                              file.path(depmap_chla_rmats_dir,
+                                        glue::glue("depmap-chla-rmats_{event}.parquet")))) %>%
     dplyr::filter(chr %in% key_chrs,
                   as.numeric(.data[[end_col]]) %in% key_ends,
-                  sample_id %in% cohort_ids) %>%
+                  sample_id %in% c(cohort_ids, depmap_chla_ids)) %>%
     dplyr::select(all_of(c("sample_id", coord_cols, psi_cols))) %>%
     dplyr::collect()
   if (junction_only) {
@@ -186,9 +202,18 @@ merged_splice_event_mat <- merged_splice_event_mat %>%
   dplyr::arrange(splice_id) %>%
   dplyr::select(splice_id, sort(setdiff(names(.), "splice_id")))
 
-arrow::write_parquet(merged_splice_event_mat,
+# PBTA samples only
+arrow::write_parquet(merged_splice_event_mat %>%
+                       dplyr::select(-any_of(depmap_chla_ids)),
                      file.path(results_dir,
                                "recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.parquet"),
+                     compression = "zstd")
+
+# PBTA samples, then DepMap and CHLA cell lines
+arrow::write_parquet(merged_splice_event_mat %>%
+                       dplyr::relocate(any_of(depmap_chla_ids), .after = last_col()),
+                     file.path(results_dir,
+                               "recurrent-primary-tumor-enriched-oncofetal-splice-event-psis-with-depmap-chla.parquet"),
                      compression = "zstd")
 ```
 

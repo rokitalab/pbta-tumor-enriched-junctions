@@ -20,10 +20,10 @@ bash run_module.sh
 * `run_module.sh` shell script to run analysis
 * `01-summary.Rmd`: Identify primary & recurrent TEJs in PBTA, and generate summary plots 
 * `02-splice-site-annotation.Rmd`: Annotate all TEJs to transcript isoforms, exons, and introns when annotation exists. For TEJs rMATS assigns to several comma-separated genes, the annotation uses the gene with the highest mean TPM across the PBTA samples in which the TEJ is detected; the output `gene_symbol` is that gene and `gene_symbol_all` keeps the original rMATS symbols
-* `03-create-recurrent-tej-cpm-matrix.R`: create PBTA TEJ CPM matrix
+* `03-create-recurrent-tej-cpm-matrix.R`: create PBTA TEJ CPM matrices (raw and ComBat-corrected), and `-with-depmap-chla` versions that add the DepMap and CHLA cell lines from `02-pbta-junction-processing`. `tej-depmap-chla-combat-status.tsv.gz` lists which TEJs were batch-corrected in each source
 * `04-create-control-tej-cpm-matrix.R`: create control cohort TEJ CPM matrix, using control samples defined in `../00-create-cohort-histologies/results/control-cohort-histologies.tsv`. Reads the cohort-filtered control rMATS parquet files written by `01-ctrl-rmats-processing` (`results/ctrl-cohort-filtered-rmats/`), so module 01 must be run first. Values rMATS did not report are filled from STAR unique junction reads (`../../data/SJ.merged.control-cohort.tsv.gz`), using module 01's fill function and per-sample scale factors (`results/star-fill-diagnostics/`); samples with no STAR reads get 0. Every recurrent TEJ has a row. Retained-intron TEJs cannot be filled from STAR and are `NA` where rMATS reported no value. Set `CTRL_CPM_STAR_FILL=FALSE` for an rMATS-only matrix
 * `05-tej-functional-summary.Rmd`: assess number of TEJs associated with protein pfam and extracellular domains. 
-* `06-generate-tej-psi-matrix.Rmd`: extract PSIs for all TEJ-associated splice events and save as matrix. A3SS/A5SS PSIs are long / (long + short) from the rMATS junction counts, as in `04-tej-differential-splicing`. 
+* `06-generate-tej-psi-matrix.Rmd`: extract PSIs for all TEJ-associated splice events and save as matrix. A3SS/A5SS PSIs are long / (long + short) from the rMATS junction counts, as in `04-tej-differential-splicing`. Also saves a `-with-depmap-chla` version; PSIs are not batch-corrected. 
 
 
 ## Directory structure
@@ -73,13 +73,17 @@ bash run_module.sh
 │   └── total-tej-n-by-sample-hist.pdf
 ├── results
 │   ├── recurrent-primary-tej-associated-splice-events.tsv
+│   ├── recurrent-primary-tumor-enriched-oncofetal-splice-event-psis-with-depmap-chla.parquet
 │   ├── recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.parquet
 │   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated-domain-updated.tsv.gz
 │   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated.tsv.gz
 │   ├── recurrent-primary-tumor-enriched-oncofetal-splice-junctions.tsv.gz
 │   ├── recurrent-tej-rna-library-bias.tsv.gz
+│   ├── tej-depmap-chla-combat-status.tsv.gz
+│   ├── tumor-enriched-oncofetal-splice-junction-cpm-combat-corrected-with-depmap-chla.parquet
 │   ├── tumor-enriched-oncofetal-splice-junction-cpm-combat-corrected.parquet
 │   ├── tumor-enriched-oncofetal-splice-junction-cpm-ctrls.parquet
+│   ├── tumor-enriched-oncofetal-splice-junction-cpm-with-depmap-chla.parquet
 │   ├── tumor-enriched-oncofetal-splice-junction-cpm.parquet
 │   └── tumor-enriched-oncofetal-splice-junctions-cohort-filtered.tsv.gz
 ├── run_module.sh

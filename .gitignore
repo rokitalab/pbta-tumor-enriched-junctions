@@ -85,6 +85,8 @@ analyses/02-pbta-junction-processing/results/all-pbta-splice-junction-log2-cpm-c
 analyses/02-pbta-junction-processing/results/pbta-merged-norm-batch-corrected-junction-cts.parquet
 analyses/02-pbta-junction-processing/results/pbta-unfiltered-junction-cts/
 analyses/02-pbta-junction-processing/results/pbta-cohort-rmats/
+analyses/02-pbta-junction-processing/results/depmap-chla-rmats/
+analyses/02-pbta-junction-processing/results/depmap-chla-*.parquet
 
 # 03-classify-tejs output
 analyses/03-classify-tejs/results/*
@@ -100,6 +102,8 @@ analyses/05-summarize-TEJs/results/tumor-enriched-oncofetal-splice-junctions-coh
 analyses/05-summarize-TEJs/results/tumor-enriched-oncofetal-splice-junction-cpm-combat-corrected.parquet
 analyses/05-summarize-TEJs/results/tumor-enriched-oncofetal-splice-junction-cpm.parquet
 analyses/05-summarize-TEJs/results/recurrent-primary-tumor-enriched-oncofetal-splice-event-psis.parquet
+analyses/05-summarize-TEJs/results/*-with-depmap-chla.parquet
+analyses/05-summarize-TEJs/results/tej-depmap-chla-combat-status.tsv.gz
 analyses/05-summarize-TEJs/results/tumor-enriched-oncofetal-splice-junction-cpm-ctrls.parquet
 analyses/05-summarize-TEJs/results/recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated-domain-updated.tsv.gz
 analyses/05-summarize-TEJs/results/recurrent-primary-tumor-enriched-oncofetal-splice-junctions-annotated.tsv.gz

@@ -1,0 +1,17 @@
+Bioassay_ID	sample_type	composition	library_strand	RNA_library	source	sample_name	broad_group	depmap_model_id	depmap_subtype	depmap_age_category
+BA_3RM1MXD0	Tumor	Derived Cell Line	Stranded	total RNA stranded	CHLA	CHLA-04-ATRT	Atypical Teratoid Rhabdoid Tumor	NA	NA	NA
+BA_HAA1W3DM	Tumor	Derived Cell Line	Stranded	total RNA stranded	CHLA	CHLA-06-ATRT	Atypical Teratoid Rhabdoid Tumor	NA	NA	NA
+BA_0WZY04TN	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	BT12	Atypical Teratoid Rhabdoid Tumor	ACH-000160	Atypical Teratoid/Rhabdoid Tumor	Pediatric
+BA_14105T0F	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	SF539	Glioma	ACH-000273	Gliosarcoma	Adult
+BA_1CDQJSWT	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	AM38	Glioma	ACH-000269	Glioblastoma	Adult
+BA_4MVKGD50	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	GB1	Glioma	ACH-000738	Glioblastoma	Adult
+BA_4SV6KYH5	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	ONS76	Medulloblastoma	ACH-000776	Medulloblastoma	Pediatric
+BA_5VVSRCAW	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	LN235	Glioma	ACH-000591	Astrocytoma	Adult
+BA_8FS4SJB0	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	SF268	Glioma	ACH-000655	Astrocytoma	Adult
+BA_BY307RHE	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	M059K	Glioma	ACH-000152	Glioblastoma	Adult
+BA_ERT5DQ7V	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	KNS42	Glioma	ACH-000622	Glioblastoma	Pediatric
+BA_HDY2PGYQ	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	SF172	Glioma	ACH-000887	Glioblastoma	Adult
+BA_NT494J36	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	KG1C	Glioma	ACH-000126	Oligodendroglioma	Pediatric
+BA_W2QS6N2V	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	DAOY	Medulloblastoma	ACH-000211	Medulloblastoma	Pediatric
+BA_XWFZHNH4	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	H4	Glioma	ACH-000389	Astrocytoma	Adult
+BA_YKJVZR7X	Tumor	Derived Cell Line	Unstranded	poly-A	DepMap	D341MED	Medulloblastoma	ACH-000095	Medulloblastoma	Pediatric

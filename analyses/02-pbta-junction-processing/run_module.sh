@@ -23,3 +23,14 @@ Rscript --vanilla 02-create-all-pbta-junction-cpm-matrix.R
 
 # Correct all-PBTA junction CPMs for RNA library-preparation batch effects.
 Rscript --vanilla 03-batch-correct-all-pbta-junction-cpm.R
+
+# Calculate CPMs for the DepMap and CHLA cell lines over the same junctions.
+Rscript --vanilla 04-process-depmap-chla-junctions.R || exit 1
+
+# Correct DepMap and CHLA junction CPMs, using corrected PBTA CPMs as reference.
+# Chunks run in parallel, so keep each worker's linear algebra single-threaded.
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  Rscript --vanilla 05-batch-correct-depmap-chla-junction-cpm.R
+
+# Merge PBTA cohort histologies with DepMap and CHLA cell line metadata.
+Rscript --vanilla 06-create-merged-histologies.R
