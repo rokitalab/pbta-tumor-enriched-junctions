@@ -1,0 +1,17 @@
+Bioassay_ID	sample_name	broad_group	depmap_model_id	depmap_subtype	depmap_age_category
+BA_BY307RHE	M059K	Glioma	ACH-000152	Glioblastoma	Adult
+BA_NT494J36	KG1C	Glioma	ACH-000126	Oligodendroglioma	Pediatric
+BA_1CDQJSWT	AM38	Glioma	ACH-000269	Glioblastoma	Adult
+BA_XWFZHNH4	H4	Glioma	ACH-000389	Astrocytoma	Adult
+BA_ERT5DQ7V	KNS42	Glioma	ACH-000622	Glioblastoma	Pediatric
+BA_4MVKGD50	GB1	Glioma	ACH-000738	Glioblastoma	Adult
+BA_W2QS6N2V	DAOY	Medulloblastoma	ACH-000211	Medulloblastoma	Pediatric
+BA_YKJVZR7X	D341MED	Medulloblastoma	ACH-000095	Medulloblastoma	Pediatric
+BA_4SV6KYH5	ONS76	Medulloblastoma	ACH-000776	Medulloblastoma	Pediatric
+BA_5VVSRCAW	LN235	Glioma	ACH-000591	Astrocytoma	Adult
+BA_HDY2PGYQ	SF172	Glioma	ACH-000887	Glioblastoma	Adult
+BA_8FS4SJB0	SF268	Glioma	ACH-000655	Astrocytoma	Adult
+BA_14105T0F	SF539	Glioma	ACH-000273	Gliosarcoma	Adult
+BA_0WZY04TN	BT12	Atypical Teratoid Rhabdoid Tumor	ACH-000160	Atypical Teratoid/Rhabdoid Tumor	Pediatric
+BA_3RM1MXD0	CHLA-04-ATRT	Atypical Teratoid Rhabdoid Tumor	NA	NA	NA
+BA_HAA1W3DM	CHLA-06-ATRT	Atypical Teratoid Rhabdoid Tumor	NA	NA	NA
