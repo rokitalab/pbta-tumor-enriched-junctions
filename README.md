@@ -59,6 +59,7 @@ bash download_data.sh --rmats
 cd /home/rstudio/pbta-tumor-enriched-junctions/analyses/module_of_interest
 bash run_module.sh
 ```
+Some steps run in parallel. On a machine with little memory, set `PARALLEL=FALSE` to run one script at a time (modules 01 and 05), and `COMBAT_WORKERS` (default 6, about 5 GB each) to a lower number for module 02.
 
 ### Below is the main directory structure listing the analyses used in this repository
 

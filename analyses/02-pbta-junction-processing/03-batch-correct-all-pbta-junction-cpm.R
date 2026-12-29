@@ -53,6 +53,9 @@ batch_corrected_pbta_file <- file.path(
 ## Process 50,000 junctions in each chunk to limit peak memory use.
 chunk_size <- 50000L
 long_update_chunk_size <- 10000L
+## Chunks are independent and are corrected in parallel. Each worker needs about
+## 5 GB of memory.
+n_workers <- as.integer(Sys.getenv("COMBAT_WORKERS", unset = "6"))
 
 ## Load the junction CPM matrix and cohort annotations
 message("Loading all-PBTA junction CPM matrix...")
@@ -261,15 +264,12 @@ message(
   length(chunk_starts), " chunk(s) of up to ", chunk_size, " rows..."
 )
 
-for (i in seq_along(chunk_starts)) {
+## Correct one chunk; returns the corrected values of its eligible rows.
+correct_chunk <- function(i) {
   start <- chunk_starts[[i]]
   end <- min(start + chunk_size - 1L, n_junctions)
   row_indices <- combat_junction_indices[start:end]
-  message(
-    "Processing chunk ", i, "/", length(chunk_starts),
-    " (", length(row_indices), " randomized junctions)..."
-  )
-  
+
   log2_cpm_chunk <- as.matrix(junction_cpm[row_indices, ..sample_ids])
   storage.mode(log2_cpm_chunk) <- "double"
   eligible_rows <- combat_eligible_rows(
@@ -277,44 +277,72 @@ for (i in seq_along(chunk_starts)) {
     batches,
     combat_design
   )
-  
+
+  corrected <- NULL
   if (any(eligible_rows)) {
-    corrected_log2_chunk <- round(sva::ComBat(
+    corrected <- round(sva::ComBat(
       dat = log2_cpm_chunk[eligible_rows, , drop = FALSE],
       batch = batch,
       mod = combat_mod,
       par.prior = TRUE
     ), 5)
-    
-    ## Update the final matrix in place and stage only genuinely corrected
-    ## rows for the later long-form CPM update.
-    corrected_row_indices <- row_indices[eligible_rows]
-    junction_cpm[
-      corrected_row_indices,
-      (sample_ids) := data.table::as.data.table(corrected_log2_chunk)
-    ]
-    
-    corrected_chunk_dt <- data.table::as.data.table(corrected_log2_chunk)
-    data.table::setnames(corrected_chunk_dt, sample_ids)
-    corrected_chunk_dt[, junction := junction_cpm$junction[corrected_row_indices]]
-    data.table::setcolorder(corrected_chunk_dt, c("junction", sample_ids))
-    correction_chunk_file <- file.path(
-      correction_chunk_dir,
-      sprintf("combat-corrected-%05d.parquet", i)
-    )
-    arrow::write_parquet(corrected_chunk_dt, correction_chunk_file, compression = "zstd")
-    correction_chunk_files <- c(correction_chunk_files, correction_chunk_file)
-    rm(corrected_log2_chunk, corrected_row_indices, corrected_chunk_dt)
   }
-  if (any(!eligible_rows)) {
-    message(
-      "Leaving ", sum(!eligible_rows), " junctions uncorrected because ",
-      "at least one library batch has zero within-batch variance or the ",
-      "observed samples do not provide a full-rank ComBat design."
-    )
+
+  list(row_indices = row_indices[eligible_rows],
+       corrected = corrected,
+       n_uncorrected = sum(!eligible_rows))
+}
+
+## Chunks are run in groups of n_workers, so at most that many corrected chunks
+## are held in memory. Only this process changes junction_cpm and writes files.
+chunk_groups <- split(seq_along(chunk_starts),
+                      (seq_along(chunk_starts) - 1L) %/% n_workers)
+
+for (chunk_group in chunk_groups) {
+  message(
+    "Processing chunk(s) ", paste(range(chunk_group), collapse = "-"), "/",
+    length(chunk_starts), "..."
+  )
+  group_results <- parallel::mclapply(chunk_group, correct_chunk,
+                                      mc.cores = n_workers,
+                                      mc.preschedule = FALSE)
+
+  for (k in seq_along(chunk_group)) {
+    i <- chunk_group[[k]]
+    result <- group_results[[k]]
+    ## a worker that fails returns an error, one that is killed returns NULL
+    if (!is.list(result)) {
+      stop("ComBat failed for chunk ", i, ": ",
+           if (is.null(result)) "the worker was killed (out of memory?)" else result)
+    }
+
+    if (!is.null(result$corrected)) {
+      ## Update the final matrix in place and stage only genuinely corrected
+      ## rows for the later long-form CPM update.
+      corrected_chunk_dt <- data.table::as.data.table(result$corrected)
+      junction_cpm[result$row_indices, (sample_ids) := corrected_chunk_dt]
+
+      data.table::setnames(corrected_chunk_dt, sample_ids)
+      corrected_chunk_dt[, junction := junction_cpm$junction[result$row_indices]]
+      data.table::setcolorder(corrected_chunk_dt, c("junction", sample_ids))
+      correction_chunk_file <- file.path(
+        correction_chunk_dir,
+        sprintf("combat-corrected-%05d.parquet", i)
+      )
+      arrow::write_parquet(corrected_chunk_dt, correction_chunk_file, compression = "zstd")
+      correction_chunk_files <- c(correction_chunk_files, correction_chunk_file)
+      rm(corrected_chunk_dt)
+    }
+    if (result$n_uncorrected > 0L) {
+      message(
+        "Chunk ", i, ": leaving ", result$n_uncorrected, " junctions uncorrected ",
+        "because at least one library batch has zero within-batch variance or ",
+        "the observed samples do not provide a full-rank ComBat design."
+      )
+    }
   }
-  
-  rm(log2_cpm_chunk, eligible_rows)
+
+  rm(group_results, result)
   gc()
 }
 
