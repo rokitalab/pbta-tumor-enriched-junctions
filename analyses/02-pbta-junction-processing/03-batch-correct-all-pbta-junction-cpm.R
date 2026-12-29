@@ -13,7 +13,6 @@ suppressPackageStartupMessages({
   library(readr)
   library(rprojroot)
   library(sva)
-  library(qs2)
 })
 
 ## Set up paths
@@ -54,9 +53,6 @@ batch_corrected_pbta_file <- file.path(
 ## Process 50,000 junctions in each chunk to limit peak memory use.
 chunk_size <- 50000L
 long_update_chunk_size <- 10000L
-
-## Threads used to compress/decompress temporary qs2 chunk files (multithreading requires qs2 built with TBB)
-qs_nthreads <- if (qs2:::check_TBB()) 8L else 1L
 
 ## Load the junction CPM matrix and cohort annotations
 message("Loading all-PBTA junction CPM matrix...")
@@ -304,9 +300,9 @@ for (i in seq_along(chunk_starts)) {
     data.table::setcolorder(corrected_chunk_dt, c("junction", sample_ids))
     correction_chunk_file <- file.path(
       correction_chunk_dir,
-      sprintf("combat-corrected-%05d.qs2", i)
+      sprintf("combat-corrected-%05d.parquet", i)
     )
-    qs2::qs_save(corrected_chunk_dt, correction_chunk_file, nthreads = qs_nthreads)
+    arrow::write_parquet(corrected_chunk_dt, correction_chunk_file, compression = "zstd")
     correction_chunk_files <- c(correction_chunk_files, correction_chunk_file)
     rm(corrected_log2_chunk, corrected_row_indices, corrected_chunk_dt)
   }
@@ -349,7 +345,7 @@ message("Replacing corrected PBTA junction CPMs in chunks...")
 data.table::setkey(pbta_merged, junction, sample_id)
 for (i in seq_along(correction_chunk_files)) {
   message("Updating corrected junction chunk ", i, "/", length(correction_chunk_files), "...")
-  corrected_chunk_dt <- data.table::as.data.table(qs2::qs_read(correction_chunk_files[[i]], nthreads = qs_nthreads))
+  corrected_chunk_dt <- data.table::as.data.table(arrow::read_parquet(correction_chunk_files[[i]]))
   long_update_starts <- seq.int(
     1L,
     nrow(corrected_chunk_dt),

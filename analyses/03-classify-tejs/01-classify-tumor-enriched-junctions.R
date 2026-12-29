@@ -52,6 +52,8 @@ print(glue::glue("Control matrices: {ctrl_results_dir}"))
 print(glue::glue("Results: {results_dir}"))
 
 source(file.path(analysis_dir, "util", "other-functions.R"))
+source(file.path(root_dir, "analyses", "01-ctrl-rmats-processing",
+                 "util", "star-junction-functions.R"))
 
 ## file paths
 
@@ -62,7 +64,7 @@ pbta_junction_file <- file.path(root_dir, "analyses",
                                 "pbta-merged-norm-batch-corrected-junction-cts.parquet")
 
 control_sj_file <- file.path(data_dir,
-                             "SJ.merged.control-cohort.tsv.gz")
+                             "SJ.merged.control-cohort.parquet")
 
 # control cohort samples; only the reference samples' STAR junctions are used
 # to exclude tumor-specific junctions

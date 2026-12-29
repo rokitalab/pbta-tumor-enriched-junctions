@@ -2,7 +2,7 @@
 ##
 ## For a random set of ~500 control splice events (SE, A3SS, A5SS) with rMATS
 ## PSI in some samples and missing in others, PSI is recalculated from STAR
-## unique junction reads (SJ.merged.control-cohort.tsv.gz) as a junction-count
+## unique junction reads (SJ.merged.control-cohort.parquet) as a junction-count
 ## PSI in which every junction has the same effective length:
 ##   SE:        PSI = ((up + down) / 2) / ((up + down) / 2 + skip)
 ##   A3SS/A5SS: PSI = long / (long + short)
@@ -46,7 +46,7 @@ out_dir <- file.path(module_dir, "results-star-fill-scaled", "psi-source-test")
 plot_dir <- file.path(out_dir, "plots")
 dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
 
-control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.tsv.gz")
+control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.parquet")
 ctrl_hist <- read_tsv(file.path(root_dir, "analyses", "00-create-cohort-histologies",
                                 "results", "control-cohort-histologies.tsv"),
                       col_types = cols(.default = "c"))
@@ -97,8 +97,7 @@ add_introns <- function(df, type) {
 
 load_events <- function(type) {
   rbindlist(imap(cohorts, function(x, cohort) {
-    df <- qs2::qs_read(file.path(data_dir, glue::glue("{x$prefix}-rmats_merged_raw_{type}.qs2")),
-                       nthreads = if (qs2:::check_TBB()) 8L else 1L)
+    df <- arrow::read_parquet(file.path(data_dir, glue::glue("{x$prefix}-rmats_merged_raw_{type}.parquet")))
     setDT(df)
     if (is.factor(df$sample_id)) df[, sample_id := as.character(sample_id)]
     df[, sample_id := sub("_.*", "", sample_id)]
@@ -131,6 +130,7 @@ load_events <- function(type) {
 }
 
 source(file.path(module_dir, "util", "rmats-processing-functions.R"))
+source(file.path(module_dir, "util", "star-junction-functions.R"))
 
 n_samples_total <- sum(lengths(map(cohorts, "samples")))
 selected <- list()
@@ -157,27 +157,13 @@ introns <- unique(rbind(
   ev[!is.na(inc2_start), .(chr, start = inc2_start, end = inc2_end)],
   ev[, .(chr, start = skip_start, end = skip_end)]
 ))
-ids_file <- tempfile(); lookup_file <- tempfile(); star_file <- tempfile()
-writeLines(samples$sample_id, ids_file)
-fwrite(introns, lookup_file, sep = "\t", col.names = FALSE)
-header <- names(fread(cmd = glue::glue("zcat {shQuote(control_sj_file)} | head -n 1")))
-col_idx <- match(c("sample_id", "chr", "intron_start", "intron_end", "unique_reads"), header)
-awk_program <- paste(
-  "BEGIN { FS=OFS=\"\\t\" }",
-  "FILENAME==ARGV[1] { ids[$1]=1; next }",
-  "FILENAME==ARGV[2] { wanted[$1 FS $2 FS $3]=1; next }",
-  "FNR==1 { next }",
-  "($s in ids) && (($c FS $a FS $b) in wanted) { print $s, $c, $a, $b, $u }"
-)
-awk_vars <- paste0("-v ", c("s", "c", "a", "b", "u"), "=", col_idx, collapse = " ")
 print("Scanning the control SJ file...")
-status <- system2("bash", c("-c", shQuote(paste(
-  "zcat", shQuote(control_sj_file), "| awk", awk_vars, shQuote(awk_program),
-  shQuote(ids_file), shQuote(lookup_file), "-"))), stdout = star_file)
-if (status != 0) stop("Failed to scan the control SJ file.")
-star <- fread(star_file, header = FALSE,
-              col.names = c("sample_id", "chr", "start", "end", "reads"),
-              colClasses = c("character", "character", "integer", "integer", "integer"))
+star <- read_star_junctions(
+  control_sj_file, samples$sample_id,
+  columns = c("sample_id", "chr", "intron_start", "intron_end", "unique_reads"),
+  introns = introns[, .(chr, intron_start = start, intron_end = end)]
+)
+setnames(star, c("sample_id", "chr", "start", "end", "reads"))
 star <- star[, .(reads = sum(reads)), by = .(sample_id, chr, start, end)]
 missing_star <- setdiff(samples$sample_id, star$sample_id)
 if (length(missing_star) > 0) {

@@ -16,7 +16,15 @@ plot_dir <- file.path(analysis_dir, "plots")
 
 # Set file paths
 pbta_a5ss_rmats_file <- file.path(data_dir,
-                                "pbta-rmats_merged_raw_A5SS.qs2")
+                                "pbta-rmats_merged_raw_A5SS.parquet")
+# download_data.sh only downloads the rMATS files with --rmats. Only the sample
+# IDs are needed here, so read them (< 1 MB) from the public bucket otherwise.
+if (!file.exists(pbta_a5ss_rmats_file)) {
+  pbta_a5ss_rmats_file <- arrow::s3_bucket(
+    "bti-openaccess-us-east-1-prd-rokita-lab/pbta-tumor-enriched-junctions/v3",
+    anonymous = TRUE, region = "us-east-1"
+  )$path(basename(pbta_a5ss_rmats_file))
+}
 
 independent_specimens_file <- file.path(data_dir,
                                         "independent-specimens.rnaseq.primary-plus-pre-release.tsv")
@@ -42,7 +50,7 @@ rare_cns_hist_file <- file.path(input_dir,
 # Wrangle data 
 
 # pull PBTA samples from one of the rMATS files
-pbta_samples <- qs2::qs_read(pbta_a5ss_rmats_file) %>%
+pbta_samples <- arrow::read_parquet(pbta_a5ss_rmats_file, col_select = "sample_id") %>%
   dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$")) %>%
   distinct(sample_id) %>%
   pull(sample_id)

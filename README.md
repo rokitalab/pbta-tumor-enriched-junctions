@@ -49,6 +49,10 @@ docker exec -ti <CONTAINER_NAME> bash
 ```
 bash download_data.sh
 ```
+The merged rMATS files (most of the release) are only needed to run modules `01-ctrl-rmats-processing` and `02-pbta-junction-processing`. To download them too, run:
+```
+bash download_data.sh --rmats
+```
 
 6. Navigate to an analysis module and run its shell script (modules are numbered and should be run in order, as later modules use results from earlier ones):
 ```

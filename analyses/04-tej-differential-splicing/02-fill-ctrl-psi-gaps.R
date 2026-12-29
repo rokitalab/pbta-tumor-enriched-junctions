@@ -38,6 +38,9 @@ suppressPackageStartupMessages({
 root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 analysis_dir <- file.path(root_dir, "analyses", "04-tej-differential-splicing")
+source(file.path(root_dir, "analyses", "01-ctrl-rmats-processing",
+                 "util", "star-junction-functions.R"))
+
 results_dir <- Sys.getenv("DS_RESULTS_DIR",
                           unset = file.path(analysis_dir, "results"))
 ctrl_dir <- Sys.getenv("CTRL_RESULTS_DIR",
@@ -56,7 +59,7 @@ events_file <- file.path(results_dir,
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 print(glue::glue("Control PSI matrices: {ctrl_dir}"))
 print(glue::glue("Filled matrices: {out_dir} (>= {min_reads} STAR reads)"))
-control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.tsv.gz")
+control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.parquet")
 
 psi_files <- c(gtex = "gtex-brain-merged-psi-mat.parquet",
                evodevo = "evodevo-merged-postnatal-collapsed-psi-mat.parquet",
@@ -136,28 +139,14 @@ print(events[, .N, by = splicing_case])
 
 ## STAR reads for those introns in the reference samples ----------------------
 
-ids_file <- tempfile(); lookup_file <- tempfile(); star_file <- tempfile()
-on.exit(unlink(c(ids_file, lookup_file, star_file)), add = TRUE)
-writeLines(unique(groups$sample_id), ids_file)
-fwrite(unique(introns[, .(chr, start, end)]), lookup_file, sep = "\t", col.names = FALSE)
-header <- names(fread(cmd = glue::glue("zcat {shQuote(control_sj_file)} | head -n 1")))
-col_idx <- match(c("sample_id", "chr", "intron_start", "intron_end", "unique_reads"), header)
-awk_program <- paste(
-  "BEGIN { FS=OFS=\"\\t\" }",
-  "FILENAME==ARGV[1] { ids[$1]=1; next }",
-  "FILENAME==ARGV[2] { wanted[$1 FS $2 FS $3]=1; next }",
-  "FNR==1 { next }",
-  "($s in ids) && $u > 0 && (($c FS $a FS $b) in wanted) { print $s, $c, $a, $b, $u }"
-)
-awk_vars <- paste0("-v ", c("s", "c", "a", "b", "u"), "=", col_idx, collapse = " ")
 print("Scanning the control SJ file...")
-status <- system2("bash", c("-c", shQuote(paste(
-  "zcat", shQuote(control_sj_file), "| awk", awk_vars, shQuote(awk_program),
-  shQuote(ids_file), shQuote(lookup_file), "-"))), stdout = star_file)
-if (status != 0) stop("Failed to scan the control SJ file.")
-star <- fread(star_file, header = FALSE,
-              col.names = c("sample_id", "chr", "start", "end", "reads"),
-              colClasses = c("character", "character", "integer", "integer", "integer"))
+star <- read_star_junctions(
+  control_sj_file, groups$sample_id,
+  columns = c("sample_id", "chr", "intron_start", "intron_end", "unique_reads"),
+  introns = introns[, .(chr, intron_start = start, intron_end = end)],
+  min_unique_reads = 1L
+)
+setnames(star, c("sample_id", "chr", "start", "end", "reads"))
 star <- star[, .(reads = sum(reads)), by = .(sample_id, chr, start, end)]
 
 # per sample and event: inclusion and skipping junction reads (sparse: only

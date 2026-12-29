@@ -43,6 +43,9 @@ suppressPackageStartupMessages({
 root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 analysis_dir <- file.path(root_dir, "analyses", "03-classify-tejs")
+source(file.path(root_dir, "analyses", "01-ctrl-rmats-processing",
+                 "util", "star-junction-functions.R"))
+
 ctrl_results_dir <- Sys.getenv(
   "CTRL_RESULTS_DIR",
   unset = file.path(root_dir, "analyses", "01-ctrl-rmats-processing", "results")
@@ -65,7 +68,7 @@ if (!dir.exists(star_diag_dir)) {
 pbta_junction_file <- file.path(root_dir, "analyses",
                                 "02-pbta-junction-processing", "results",
                                 "pbta-merged-norm-batch-corrected-junction-cts.parquet")
-control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.tsv.gz")
+control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.parquet")
 ctrl_hist_file <- file.path(root_dir, "analyses", "00-create-cohort-histologies",
                             "results", "control-cohort-histologies.tsv")
 
@@ -202,37 +205,13 @@ print(sample_info[, .(n_samples = uniqueN(sample_id), n_groups = uniqueN(group))
 ## STAR unique reads for the candidate introns --------------------------------
 
 ref_ids <- unique(sample_info$sample_id)
-ids_file <- tempfile(fileext = ".txt")
-lookup_file <- tempfile(fileext = ".tsv")
-star_file <- tempfile(fileext = ".tsv")
-on.exit(unlink(c(ids_file, lookup_file, star_file)), add = TRUE)
-writeLines(ref_ids, ids_file)
-fwrite(unique(cand[, .(chr, intron_start, intron_end)]), lookup_file,
-       sep = "\t", col.names = FALSE)
-
-header <- names(fread(cmd = glue::glue("zcat {shQuote(control_sj_file)} | head -n 1")))
-col_idx <- match(c("sample_id", "chr", "intron_start", "intron_end", "unique_reads"),
-                 header)
-stopifnot(!anyNA(col_idx))
-awk_program <- paste(
-  "BEGIN { FS=OFS=\"\\t\" }",
-  "FILENAME==ARGV[1] { ids[$1]=1; next }",
-  "FILENAME==ARGV[2] { wanted[$1 FS $2 FS $3]=1; next }",
-  "FNR==1 { next }",
-  "($s in ids) && $u > 0 && (($c FS $a FS $b) in wanted) { print $s, $c, $a, $b, $u }"
-)
-awk_vars <- paste0("-v ", c("s", "c", "a", "b", "u"), "=", col_idx, collapse = " ")
-cmd <- paste("zcat", shQuote(control_sj_file), "| awk", awk_vars,
-             shQuote(awk_program), shQuote(ids_file), shQuote(lookup_file), "-")
 print("Scanning the control SJ file...")
-status <- system2("bash", c("-c", shQuote(cmd)), stdout = star_file)
-if (status != 0) stop("Failed to scan the control SJ file.")
-
-star <- fread(star_file, header = FALSE,
-              col.names = c("sample_id", "chr", "intron_start", "intron_end",
-                            "unique_reads"),
-              colClasses = c("character", "character", "integer", "integer",
-                             "integer"))
+star <- read_star_junctions(
+  control_sj_file, ref_ids,
+  columns = c("sample_id", "chr", "intron_start", "intron_end", "unique_reads"),
+  introns = cand,
+  min_unique_reads = 1L
+)
 if (anyDuplicated(star[, .(sample_id, chr, intron_start, intron_end)])) {
   stop("The control SJ file has more than one row per sample and intron.")
 }

@@ -18,12 +18,13 @@ bash run_module.sh
 * `03-create-pedbrain-matrices.R` generated splice event matrices from normal pediatric brain samples
 * `04-create-brain-celltype-matrices.R` generated splice event matrices from normal pediatric brain cell types
 
-Each script also saves its cohort-filtered rMATS tables (suffix-free sample IDs, original 0-based start coordinates, columns used for PSI and junction processing) to `results/ctrl-cohort-filtered-rmats/{gtex,evodevo,normal_ped_brain,brain_cell_type}-cohort-filtered-rmats_{SE,RI,A3SS,A5SS}.parquet`. `05-summarize-TEJs/04-create-control-tej-cpm-matrix.R` reads these files instead of the qs2 files. The GTEx files include both brain and non-brain samples.
+Each script also saves its cohort-filtered rMATS tables (suffix-free sample IDs, original 0-based start coordinates, columns used for PSI and junction processing) to `results/ctrl-cohort-filtered-rmats/{gtex,evodevo,normal_ped_brain,brain_cell_type}-cohort-filtered-rmats_{SE,RI,A3SS,A5SS}.parquet`. `05-summarize-TEJs/04-create-control-tej-cpm-matrix.R` reads these files instead of the full rMATS files. The GTEx files include both brain and non-brain samples.
+* `util/star-junction-functions.R` function to read the control STAR junction parquet file, filtered by sample and intron. Also used by modules `03`, `04` and `05`.
 * `util/rmats-processing-functions.R` scripts containing functions to process raw rMATS data, normal junction and target counts, calculate mean CPMs by subgroups, and generate matrices. Junction tables from all four event types (SE, RI, A3SS, A5SS) are merged per sample before summarizing; when a junction is reported by more than one splice event, the maximum read count per sample is retained, matching junction processing in `02-pbta-junction-processing`. GTEx rMATS rows are processed in chunks (`extract_junctions_in_chunks()`) and junction matrices are summarized in junction chunks (`summarize_junctions_in_chunks()`) to limit memory use.
 
 ### STAR fill of control CPMs and PSIs
 
-rMATS reports a junction or event for a sample only when it finds it in that sample, so without a fill each control group mean would summarize a variable subset of the group's samples. Both fills use STAR unique junction reads (`SJ.merged.control-cohort.tsv.gz`) of the GTEx brain, Evo-Devo, pediatric brain and brain cell type samples. GTEx non-brain samples are not in the control STAR file and keep rMATS-only values. Both fills are on by default.
+rMATS reports a junction or event for a sample only when it finds it in that sample, so without a fill each control group mean would summarize a variable subset of the group's samples. Both fills use STAR unique junction reads (`SJ.merged.control-cohort.parquet`) of the GTEx brain, Evo-Devo, pediatric brain and brain cell type samples. GTEx non-brain samples are not in the control STAR file and keep rMATS-only values. Both fills are on by default.
 
 **Junction CPMs.** Junction values that rMATS did not report for a sample are filled from STAR junction counts. They are normalized to the same rMATS input read count and scaled per sample to the rMATS scale; a sample with no STAR reads gets 0. Every sample therefore contributes to every junction's mean and SD. Per-sample scale factors and per-junction diagnostics are written to `results/star-fill-diagnostics/`; `03-classify-tejs/00-make-star-only-ctrl-matrices.R` reuses the scale factors. Set `CTRL_CPM_STAR_FILL=FALSE` to turn the fill off.
 
@@ -48,9 +49,9 @@ Rscript --vanilla util/star-psi-fill-assessment.R results
 `util/star-psi-fill-assessment.R` compares STAR and rMATS PSIs where both exist, tests for event-level bias, checks whether the cells rMATS left out behave like the ones it reported, and measures the fill's effect on group PSIs at several read thresholds. It writes its tables and plots to `<results dir>/star-psi-fill-assessment/`.
 
 ## Input files
-* `../../data/{gtex,evodevo,normal_ped_brain,brain_cell_type}-rmats_merged_raw_{SE,RI,A3SS,A5SS}.qs2` merged rMATS output for each control cohort and event type
+* `../../data/{gtex,evodevo,normal_ped_brain,brain_cell_type}-rmats_merged_raw_{SE,RI,A3SS,A5SS}.parquet` merged rMATS output for each control cohort and event type
 * `../../data/{gtex,evodevo,normal_ped_brain,brain_cell_type}_input_read_counts.tsv` rMATS input read counts per sample, used to normalize junction counts to CPM
-* `../../data/SJ.merged.control-cohort.tsv.gz` STAR junction counts (`unique_reads`) for the GTEx brain, Evo-Devo, pediatric brain and brain cell type samples, used to fill junction CPMs and PSIs that rMATS did not report
+* `../../data/SJ.merged.control-cohort.parquet` STAR junction counts (`unique_reads`) for the GTEx brain, Evo-Devo, pediatric brain and brain cell type samples, used to fill junction CPMs and PSIs that rMATS did not report
 * `../../data/histologies.tsv`, `../../data/evodevo-histologies.tsv`, `../../data/ped-normal-brain-histologies.tsv`, `../../data/GSE73721-normal-histologies.tsv` sample metadata for GTEx, Evo-Devo, pediatric brain and brain cell type samples
 * `../00-create-cohort-histologies/results/control-cohort-histologies.tsv` control cohort samples to include in matrices
 * `../00-create-cohort-histologies/results/gtex-non-brain-sample-metadata.tsv` GTEx non-brain samples to include in non-brain matrices
