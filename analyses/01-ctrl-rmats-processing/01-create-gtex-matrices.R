@@ -30,7 +30,6 @@
 #   diagnostics to results/star-psi-fill-diagnostics/
 
 library(tidyverse)
-library(qs2)
 library(stringr)
 library(data.table)
 
@@ -51,6 +50,7 @@ ctrl_rmats_dir <- file.path(results_dir, "ctrl-cohort-filtered-rmats")
 dir.create(ctrl_rmats_dir, recursive = TRUE, showWarnings = FALSE)
 
 source(file.path(analysis_dir, "util", "rmats-processing-functions.R"))
+source(file.path(analysis_dir, "util", "star-junction-functions.R"))
 
 # STAR PSI fill (on unless CTRL_PSI_STAR_FILL=FALSE; see psi_star_fill_settings())
 psi_star_fill <- psi_star_fill_settings(results_dir)
@@ -62,17 +62,17 @@ junction_chunk_size <- 1e5
 
 # Set file paths
 gtex_rmats_files <- list(
-  "SE" = file.path(data_dir, "gtex-rmats_merged_raw_SE.qs2"),
-  "RI" = file.path(data_dir, "gtex-rmats_merged_raw_RI.qs2"),
-  "A3SS" = file.path(data_dir, "gtex-rmats_merged_raw_A3SS.qs2"),
-  "A5SS" = file.path(data_dir, "gtex-rmats_merged_raw_A5SS.qs2")
+  "SE" = file.path(data_dir, "gtex-rmats_merged_raw_SE.parquet"),
+  "RI" = file.path(data_dir, "gtex-rmats_merged_raw_RI.parquet"),
+  "A3SS" = file.path(data_dir, "gtex-rmats_merged_raw_A3SS.parquet"),
+  "A5SS" = file.path(data_dir, "gtex-rmats_merged_raw_A5SS.parquet")
 )
 gtex_read_file <- file.path(data_dir,
                             "gtex_input_read_counts.tsv")
 
 # STAR junction counts for control cohort samples
 control_sj_file <- file.path(data_dir,
-                             "SJ.merged.control-cohort.tsv.gz")
+                             "SJ.merged.control-cohort.parquet")
 
 # GTEx metadata
 hist_file <- file.path(data_dir,

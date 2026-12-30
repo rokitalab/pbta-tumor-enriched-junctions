@@ -7,7 +7,7 @@ set -euo pipefail
 output_dir="${TEJ_RESULTS_DIR:-results}"
 
 # GENCODE annotation used to define protein-coding CDS
-gtf_file="../../data/gencode.v50.primary_assembly.annotation.gtf.gz"
+gtf_file="../../data/reference/gencode.v50.primary_assembly.annotation.gtf.gz"
 
 # set file names
 # input: 6-column BED of junction spans, one row per junction (chr, start,
@@ -81,9 +81,9 @@ annotate_domains() {
   } > "$2"
 }
 
-annotate_domains ../../data/unipLocExtra.hg38.col.txt "$output_cds_ec_filename"
-annotate_domains ../../data/unipLocTransMemb.hg38.col.txt "$output_cds_tmem_filename"
-annotate_domains ../../data/unipLocCytopl.hg38.col.txt "$output_cds_cyto_filename"
+annotate_domains ../../data/reference/unipLocExtra.hg38.col.txt "$output_cds_ec_filename"
+annotate_domains ../../data/reference/unipLocTransMemb.hg38.col.txt "$output_cds_tmem_filename"
+annotate_domains ../../data/reference/unipLocCytopl.hg38.col.txt "$output_cds_cyto_filename"
 
 ## Extract overlapping junctions for each domain type
 printf "junction\tjunction_preference\tdomain_type\tdomain_start\tdomain_end\toverlap_start\toverlap_end\n" > "$output_target_list_filename"

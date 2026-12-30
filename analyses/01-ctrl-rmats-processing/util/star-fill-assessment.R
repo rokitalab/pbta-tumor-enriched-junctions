@@ -49,6 +49,7 @@ root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
 data_dir <- file.path(root_dir, "data")
 module_dir <- file.path(root_dir, "analyses", "01-ctrl-rmats-processing")
 source(file.path(module_dir, "util", "rmats-processing-functions.R"))
+source(file.path(module_dir, "util", "star-junction-functions.R"))
 
 args <- commandArgs(trailingOnly = TRUE)
 scaled_dir <- if (length(args) >= 1) args[[1]] else file.path(module_dir, "results-star-fill-scaled")
@@ -59,7 +60,7 @@ cache_dir <- file.path(out_dir, "cache")
 for (d in c(plot_dir, cache_dir)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
 
 rmats_cache_dir <- file.path(scaled_dir, "ctrl-cohort-filtered-rmats")
-control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.tsv.gz")
+control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.parquet")
 ctrl_hist <- fread(file.path(root_dir, "analyses", "00-create-cohort-histologies",
                              "results", "control-cohort-histologies.tsv"))
 

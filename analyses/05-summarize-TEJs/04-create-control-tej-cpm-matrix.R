@@ -39,6 +39,8 @@ ctrl_module_dir <- file.path(root_dir, "analyses", "01-ctrl-rmats-processing")
 ctrl_fns <- new.env()
 sys.source(file.path(ctrl_module_dir, "util", "rmats-processing-functions.R"),
            envir = ctrl_fns)
+sys.source(file.path(ctrl_module_dir, "util", "star-junction-functions.R"),
+           envir = ctrl_fns)
 
 # Set file paths
 
@@ -102,7 +104,7 @@ ctrl_hist_file <- file.path(root_dir, "analyses",
                             "control-cohort-histologies.tsv")
 
 # STAR junction counts and per-sample STAR-to-rMATS scale factors
-control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.tsv.gz")
+control_sj_file <- file.path(data_dir, "SJ.merged.control-cohort.parquet")
 star_diag_dir <- file.path(ctrl_module_dir, "results", "star-fill-diagnostics")
 
 recur_tej_file <- file.path(results_dir,

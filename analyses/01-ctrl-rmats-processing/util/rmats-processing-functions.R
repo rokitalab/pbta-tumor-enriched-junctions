@@ -45,29 +45,28 @@ rmats_count_cols <- list(
 
 # Load a merged rMATS file, strip the sample ID suffix, filter for the
 # requested samples, and convert start coordinates to one-based.
-# Columns not used for PSI or junction processing are dropped immediately
-# (by reference, no copy), so the sample filter and later steps copy less data.
+# Columns not used for PSI or junction processing are not read, so the sample
+# filter and later steps copy less data.
 # The suffix is stripped on unique sample IDs only, and samples are filtered
 # before coordinates are converted (in place), to avoid full-table copies.
-# qs2 decompression uses `nthreads` threads when qs2 was built with TBB
-# (see Dockerfile); otherwise it falls back to a single thread.
 # If `cache_file` is given, the sample-filtered table (suffix-free sample IDs,
 # original 0-based start coordinates) is also written there as parquet, for
-# downstream modules (05-summarize-TEJs) to read instead of the qs2 file.
+# downstream modules (05-summarize-TEJs) to read instead of the full rMATS file.
 load_rmats <- function(file, event_type, sample_ids, keep_used_cols_only = TRUE,
-                       nthreads = if (qs2:::check_TBB()) 8L else 1L,
                        cache_file = NULL){
   
-  df <- qs2::qs_read(file, nthreads = nthreads)
-  setDT(df)
-  
+  read_cols <- names(arrow::open_dataset(file)$schema)
+
   if (keep_used_cols_only) {
     keep_cols <- c("sample_id", "geneSymbol", "chr", "strand", "IncLevel1",
                    rmats_event_coord_cols[[event_type]],
                    rmats_count_cols[[event_type]])
-    drop_cols <- setdiff(names(df), keep_cols)
-    if (length(drop_cols) > 0) df[, (drop_cols) := NULL]
+    # keeps the file's column order
+    read_cols <- intersect(read_cols, keep_cols)
   }
+
+  df <- arrow::read_parquet(file, col_select = all_of(read_cols))
+  setDT(df)
 
   if (is.factor(df$sample_id)) {
     df[, sample_id := as.character(sample_id)]
@@ -486,40 +485,15 @@ junction_to_intron <- function(junctions){
 }
 
 # Load STAR junction counts for the requested samples from the merged control
-# SJ file, streaming it through awk so only those samples' rows reach R.
+# SJ file (needs star-junction-functions.R).
 # Stops if any requested sample is absent from the file.
 load_star_junctions <- function(sj_file, sample_ids){
 
-  if (!file.exists(sj_file)) {
-    stop(glue::glue("STAR junction file does not exist: {sj_file}"))
-  }
-
-  header <- names(fread(cmd = glue::glue("zcat {shQuote(sj_file)} | head -n 1")))
-  required <- c("sample_id", "chr", "intron_start", "intron_end",
+  star_df <- read_star_junctions(
+    sj_file, sample_ids,
+    columns = c("sample_id", "chr", "intron_start", "intron_end",
                 "annotated", "unique_reads")
-  if (!all(required %in% header)) {
-    stop("STAR junction file must contain columns: ",
-         paste(required, collapse = ", "))
-  }
-  col_idx <- match(required, header)
-
-  ids_file <- tempfile("star-sample-ids-", fileext = ".txt")
-  on.exit(unlink(ids_file), add = TRUE)
-  writeLines(unique(sample_ids), ids_file)
-
-  awk_program <- paste0(
-    "NR==FNR { wanted[$1]=1; next } ",
-    "FNR==1 || ($", col_idx[1], " in wanted) { print ",
-    paste0("$", col_idx, collapse = ", "), " }"
   )
-  cmd <- paste("zcat", shQuote(sj_file), "|",
-               "awk -F'\\t' -v OFS='\\t'", shQuote(awk_program),
-               shQuote(ids_file), "-")
-
-  star_df <- fread(cmd = cmd,
-                   colClasses = list(character = c("sample_id", "chr"),
-                                     integer = c("intron_start", "intron_end",
-                                                 "annotated", "unique_reads")))
 
   missing_ids <- setdiff(unique(sample_ids), unique(star_df$sample_id))
   if (length(missing_ids) > 0) {

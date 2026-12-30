@@ -46,7 +46,7 @@ domain_file <- file.path(results_dir,
                          "tumor-enriched-oncofetal-splice-junctions-domain-anno.uniq.tsv")
 
 exp_file <- file.path(data_dir, 
-                      "pbta_gene-expression-rsem-tpm-collapsed.rds")
+                      "pbta_gene-expression-rsem-tpm-collapsed.parquet")
 
 # Define tpm_cutff
 tpm_cutoff <- 10
@@ -109,8 +109,9 @@ enr_jc_domain_df <- enr_jc_df %>%
 samples_of_int <- unique(enr_jc_domain_df$sample_id)
 
 # read in exp file and filter for samples in tej df
-exp <- readRDS(exp_file) %>%
-  select(any_of(samples_of_int))
+exp <- arrow::read_parquet(exp_file,
+                           col_select = any_of(c("gene_symbol", samples_of_int))) %>%
+  column_to_rownames("gene_symbol")
 
 # append TPM and only retain junctions in genes with TPM >= defined cutoff
 enr_jc_domain_expr_df <- add_TPM_values(enr_jc_domain_df, exp) %>%

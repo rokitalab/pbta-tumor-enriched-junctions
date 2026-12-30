@@ -8,7 +8,7 @@
 # - loads PBTA rMATS files (once per event type) for cohort samples
 # - saves cohort-filtered rMATS tables (suffix-free sample IDs, 0-based start
 #   coordinates) as parquet files for downstream modules (04, 05), which then
-#   do not need to read the full qs2 files
+#   do not need to read the full rMATS files
 # - pulls splice event junction coordinates and counts
 # - saves the unfiltered cohort junction counts by event type, which
 #   02-create-all-pbta-junction-cpm-matrix.R uses instead of re-reading the
@@ -18,7 +18,6 @@
 
 # Load libraries
 library(tidyverse)
-library(qs2)
 library(stringr)
 library(data.table)
 
@@ -36,15 +35,12 @@ if (!dir.exists(results_dir)){
 
 source(file.path(analysis_dir, "util", "rmats-processing-functions.R"))
 
-# Threads used to decompress the qs2 rMATS files (multithreading requires qs2 built with TBB)
-qs_nthreads <- if (qs2:::check_TBB()) 8L else 1L
-
 # Set file paths
 rmats_files <- list(
-  "SE" = file.path(data_dir, "pbta-rmats_merged_raw_SE.qs2"),
-  "RI" = file.path(data_dir, "pbta-rmats_merged_raw_RI.qs2"),
-  "A3SS" = file.path(data_dir, "pbta-rmats_merged_raw_A3SS.qs2"),
-  "A5SS" = file.path(data_dir, "pbta-rmats_merged_raw_A5SS.qs2")
+  "SE" = file.path(data_dir, "pbta-rmats_merged_raw_SE.parquet"),
+  "RI" = file.path(data_dir, "pbta-rmats_merged_raw_RI.parquet"),
+  "A3SS" = file.path(data_dir, "pbta-rmats_merged_raw_A3SS.parquet"),
+  "A5SS" = file.path(data_dir, "pbta-rmats_merged_raw_A5SS.parquet")
 )
 read_file <- file.path(data_dir,
                        "pbta_input_read_counts.tsv")
@@ -136,19 +132,19 @@ jc_list <- list()
 for (event in names(rmats_files)) {
 
   print(glue::glue("Loading {event} rMATS..."))
-  rmats <- qs2::qs_read(rmats_files[[event]], nthreads = qs_nthreads)
-  setDT(rmats)
-
-  # drop unused columns by reference before any copying
+  # read used columns only, in the file's column order
   cache_cols <- c(rmats_keep_cols[[event]], rmats_cache_extra_cols[[event]])
-  drop_cols <- setdiff(names(rmats), cache_cols)
-  if (length(drop_cols) > 0) rmats[, (drop_cols) := NULL]
+  read_cols <- intersect(names(arrow::open_dataset(rmats_files[[event]])$schema),
+                         cache_cols)
+  rmats <- arrow::read_parquet(rmats_files[[event]],
+                               col_select = all_of(read_cols))
+  setDT(rmats)
 
   # remove suffix from sample ID and retain cohort samples
   rmats[, sample_id := strip_sample_suffix(sample_id)]
   rmats <- rmats[sample_id %chin% cohort_sample_ids]
 
-  # save cohort-filtered rMATS table (0-based starts, as in the qs2 files)
+  # save cohort-filtered rMATS table (0-based starts, as in the full rMATS files)
   print(glue::glue("Saving cohort-filtered {event} rMATS parquet..."))
   arrow::write_parquet(
     rmats,
