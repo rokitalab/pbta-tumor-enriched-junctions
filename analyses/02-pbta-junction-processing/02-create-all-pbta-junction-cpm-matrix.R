@@ -102,9 +102,10 @@ print(glue::glue(
 ))
 
 # Load the unfiltered cohort junction counts (all event types) written by
-# 01-get-junction-counts.R, retaining only the junctions selected above. Arrow
-# applies the junction filter while reading, so excluded junctions are never
-# materialized in R.
+# 01-get-junction-counts.R, retaining only the junctions selected above. DuckDB
+# looks up the junctions and collapses duplicate junction/sample records (more
+# than one rMATS event can report a junction) to the maximum count, so R only
+# receives one row of integers per junction and sample.
 unfiltered_junction_files <- list.files(unfiltered_junction_dir,
                                         pattern = "\\.parquet$",
                                         full.names = TRUE)
@@ -114,87 +115,65 @@ if (length(unfiltered_junction_files) == 0) {
 }
 
 print("Loading unfiltered PBTA cohort junction counts...")
-merged_junction_dt <- arrow::open_dataset(unfiltered_junction_files) %>%
-  dplyr::filter(junction %in% pbta_junctions) %>%
-  dplyr::collect() %>%
-  as.data.table()
+# levels are sorted, so rows and columns of the matrix are in ID order
+junction_levels <- sort(pbta_junctions, method = "radix")
+sample_levels <- sort(unique(read_cts$sample_id), method = "radix")
+
+con <- DBI::dbConnect(duckdb::duckdb())
+DBI::dbExecute(con, "SET preserve_insertion_order = false")
+DBI::dbExecute(con, "SET memory_limit = '60GB'")
+DBI::dbExecute(con, sprintf("SET temp_directory = '%s'", tempfile("duckdb-")))
+DBI::dbWriteTable(con, "junctions",
+                  data.frame(junction = junction_levels,
+                             junction_code = seq_along(junction_levels)))
+DBI::dbWriteTable(con, "samples",
+                  data.frame(sample_id = sample_levels,
+                             sample_code = seq_along(sample_levels)))
+file_list <- paste0("'", unfiltered_junction_files, "'", collapse = ", ")
+junction_dt <- as.data.table(DBI::dbGetQuery(con, glue::glue("
+  SELECT s.sample_code, j.junction_code, max(c.junction_ct) AS junction_count
+  FROM read_parquet([{file_list}]) c
+  JOIN junctions j ON c.junction = j.junction
+  LEFT JOIN samples s ON c.sample_id = s.sample_id
+  WHERE c.junction_ct IS NOT NULL
+  GROUP BY s.sample_code, j.junction_code
+")))
+DBI::dbDisconnect(con, shutdown = TRUE)
 gc()
 
-# At this point all event types have been combined, so junction support can be
-# counted across the complete PBTA data set without first creating a dense CPM
-# matrix. Remove junctions with non-missing counts in fewer than two samples.
-
-# Recode junction strings as integers for all grouping, sorting and joining
-# below. Radix-sorting and grouping tens of millions of integers is far cheaper
-# than doing the same on character vectors. Levels are sorted lexicographically
-# so the integer order matches the string order, preserving output row order.
-junction_levels <- sort(unique(merged_junction_dt$junction), method = "radix")
-merged_junction_dt[, junction := chmatch(junction, junction_levels)]
-gc()
-
-junction_sample_counts <- merged_junction_dt[
-  , .(n_non_na_samples = uniqueN(sample_id[!is.na(junction_ct)])),
-  by = junction
-]
-low_support_junctions <- junction_sample_counts[
-  n_non_na_samples < 2L,
-  junction
-]
-
-print(glue::glue(
-  "Removing {length(low_support_junctions)} junctions with non-NA counts ",
-  "in fewer than two PBTA samples..."
-))
-merged_junction_dt <- merged_junction_dt[
-  !junction %in% low_support_junctions
-]
-rm(junction_sample_counts, low_support_junctions)
-gc()
-
-# Generate the CPM matrix in junction chunks.  A full junction-by-sample cast
-# would require materializing all >3M junctions at once; keeping each junction
-# in exactly one chunk also ensures duplicate junction/sample records are
-# collapsed correctly by generate_norm_junction_mat().
-junction_chunk_size <- 100000L
-setkey(merged_junction_dt, junction)
-
-junction_ids <- unique(merged_junction_dt$junction)
-chunk_starts <- seq.int(1L, length(junction_ids), by = junction_chunk_size)
-all_junction_cpm_chunks <- vector("list", length(chunk_starts))
-
-print(glue::glue(
-  "Calculating all-junction CPMs in {length(chunk_starts)} chunks of up to ",
-  "{junction_chunk_size} junctions..."
-))
-for (i in seq_along(chunk_starts)) {
-  start <- chunk_starts[[i]]
-  end <- min(start + junction_chunk_size - 1L, length(junction_ids))
-  junction_chunk_ids <- junction_ids[start:end]
-  
-  print(glue::glue(
-    "Normalizing junction chunk {i}/{length(chunk_starts)} ",
-    "({length(junction_chunk_ids)} junctions)..."
-  ))
-  
-  # A keyed data.table subset avoids repeatedly scanning all junction records.
-  junction_chunk_df <- merged_junction_dt[
-    .(junction_chunk_ids),
-    on = .(junction),
-    nomatch = 0L
-  ]
-  
-  all_junction_cpm_chunks[[i]] <- generate_norm_junction_mat(
-    junction_chunk_df,
-    read_cts,
-    group_col = "sample_id"
-  )
+if (anyNA(junction_dt$sample_code)) {
+  stop("Some junction records have no matching used_read_count.")
 }
 
-all_junction_cpm_mat <- rbindlist(all_junction_cpm_chunks, use.names = TRUE)
+# Remove junctions with non-missing counts in fewer than two samples.
+n_samples <- tabulate(junction_dt$junction_code, length(junction_levels))
+kept_junctions <- which(n_samples >= 2L)
+print(glue::glue(
+  "Removing {sum(n_samples == 1L)} junctions with non-NA counts ",
+  "in fewer than two PBTA samples..."
+))
+matrix_row <- match(seq_along(junction_levels), kept_junctions)
 
-# map integer junction codes back to their original strings
-all_junction_cpm_mat[, junction := junction_levels[junction]]
-rm(merged_junction_dt, all_junction_cpm_chunks)
+# Fill the junction-by-sample CPM matrix one sample column at a time. Junctions
+# that rMATS did not report for a sample are NA.
+print(glue::glue("Calculating CPMs of {length(kept_junctions)} junctions..."))
+setkey(junction_dt, sample_code)
+used_reads <- read_cts$used_read_count[match(sample_levels, read_cts$sample_id)]
+sample_rows <- junction_dt[, .(start = .I[1L], n = .N), by = sample_code]
+cpm_columns <- lapply(seq_len(nrow(sample_rows)), function(i) {
+  rows <- seq.int(sample_rows$start[i], length.out = sample_rows$n[i])
+  matrix_rows <- matrix_row[junction_dt$junction_code[rows]]
+  in_matrix <- !is.na(matrix_rows)
+  cpm <- rep(NA_real_, length(kept_junctions))
+  cpm[matrix_rows[in_matrix]] <- junction_dt$junction_count[rows[in_matrix]] /
+    used_reads[sample_rows$sample_code[i]] * 1e6
+  cpm
+})
+all_junction_cpm_mat <- setDT(c(
+  list(junction = junction_levels[kept_junctions]),
+  setNames(cpm_columns, sample_levels[sample_rows$sample_code])
+))
+rm(junction_dt, cpm_columns)
 gc()
 
 print("Saving all-junction CPM matrix...")

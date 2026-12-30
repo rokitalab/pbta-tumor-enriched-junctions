@@ -126,8 +126,17 @@ rmats_start_cols <- list(
 # matrix, and junctions with >= 3 reads are retained for normalization here.
 # (Filtering junctions to >= 3 reads also removes every event without any
 # junction count >= 3, so no separate event-level filter is needed.)
+#
+# Junction IDs are built once per unique event. Sample rows carry integer codes
+# for junctions and samples, which are much faster to sort and group than
+# strings. Chunk files are written in parallel; set JUNCTION_WORKERS to change
+# the number of processes.
 extraction_chunk_size <- 1e7
+n_workers <- as.integer(Sys.getenv("JUNCTION_WORKERS", unset = "6"))
+sample_levels <- sort(unique(cohort_sample_ids), method = "radix")
 jc_list <- list()
+annot_list <- list()
+level_list <- list()
 
 for (event in names(rmats_files)) {
 
@@ -144,119 +153,169 @@ for (event in names(rmats_files)) {
   rmats[, sample_id := strip_sample_suffix(sample_id)]
   rmats <- rmats[sample_id %chin% cohort_sample_ids]
 
-  # save cohort-filtered rMATS table (0-based starts, as in the full rMATS files)
+  # save cohort-filtered rMATS table (0-based starts, as in the full rMATS
+  # files) in a background process
   print(glue::glue("Saving cohort-filtered {event} rMATS parquet..."))
-  arrow::write_parquet(
-    rmats,
-    file.path(cohort_rmats_dir,
-              glue::glue("pbta-cohort-filtered-rmats_{event}.parquet")),
-    compression = "zstd"
-  )
+  cache_job <- parallel::mcparallel({
+    arrow::write_parquet(
+      rmats,
+      file.path(cohort_rmats_dir,
+                glue::glue("pbta-cohort-filtered-rmats_{event}.parquet")),
+      compression = "zstd"
+    )
+    TRUE
+  })
 
   # drop columns only needed downstream, and convert start coordinates to
   # one-based
   rmats[, (rmats_cache_extra_cols[[event]]) := NULL]
   start_cols <- rmats_start_cols[[event]]
-  rmats[, (start_cols) := lapply(.SD, function(x) x + 1), .SDcols = start_cols]
+  rmats[, (start_cols) := lapply(.SD, function(x) as.integer(x) + 1L), .SDcols = start_cols]
+
+  # integer index of each row's splice event, and the junctions of each event
+  count_cols <- grep("_count$", rmats_keep_cols[[event]], value = TRUE)
+  event_cols <- setdiff(rmats_keep_cols[[event]],
+                        c("sample_id", "geneSymbol", count_cols))
+  event_idx <- frankv(rmats, cols = event_cols, ties.method = "dense")
+  first_row <- which(!duplicated(event_idx))
+  # one block of rows per junction type, in the order of count_cols
+  event_junctions <- create_junction_df(rmats[first_row], event_type = event)$junction
+  junction_levels <- unique(event_junctions)
+  jc_codes <- lapply(seq_along(count_cols), function(k) {
+    codes <- integer(length(first_row))
+    block <- (k - 1L) * length(first_row) + seq_along(first_row)
+    codes[event_idx[first_row]] <- chmatch(event_junctions[block], junction_levels)
+    codes
+  })
 
   starts <- seq(1, nrow(rmats), by = extraction_chunk_size)
-  filtered_chunk_list <- list()
+  chunk_rows <- function(i) {
+    starts[[i]]:min(starts[[i]] + extraction_chunk_size - 1, nrow(rmats))
+  }
 
   print(glue::glue("Creating {event} junction df in {length(starts)} chunk(s)..."))
-  for (i in seq_along(starts)) {
-    idx <- starts[[i]]:min(starts[[i]] + extraction_chunk_size - 1, nrow(rmats))
-    chunk_junctions <- create_junction_df(rmats[idx], event_type = event)
 
-    # unfiltered junction counts for 02-create-all-pbta-junction-cpm-matrix.R
+  # unfiltered junction counts for 02-create-all-pbta-junction-cpm-matrix.R
+  written <- parallel::mclapply(seq_along(starts), function(i) {
+    idx <- chunk_rows(i)
     arrow::write_parquet(
-      chunk_junctions[, .(sample_id, junction, junction_ct)],
+      rbindlist(lapply(seq_along(count_cols), function(k) {
+        data.table(sample_id = rmats$sample_id[idx],
+                   junction = junction_levels[jc_codes[[k]][event_idx[idx]]],
+                   junction_ct = rmats[[count_cols[[k]]]][idx])
+      })),
       file.path(unfiltered_junction_dir,
                 sprintf("%s-%04d.parquet", event, i)),
       compression = "zstd"
     )
-
-    # filter out low junction counts
-    filtered_chunk_list[[i]] <- chunk_junctions[junction_ct >= 3]
-    rm(chunk_junctions)
+    TRUE
+  }, mc.cores = n_workers, mc.preschedule = FALSE)
+  # a killed process returns NULL and a failed one an error
+  if (!all(vapply(written, isTRUE, logical(1)))) {
+    stop("Could not write all ", event, " junction files (out of memory? try a ",
+         "lower JUNCTION_WORKERS).")
   }
 
-  jc_list[[event]] <- rbindlist(filtered_chunk_list)
-  rm(rmats, filtered_chunk_list)
+  # filter out low junction counts
+  sample_codes <- chmatch(rmats$sample_id, sample_levels)
+  jc_df <- rbindlist(lapply(seq_along(starts), function(i) {
+    idx <- chunk_rows(i)
+    rbindlist(lapply(seq_along(count_cols), function(k) {
+      ct <- rmats[[count_cols[[k]]]][idx]
+      keep <- which(ct >= 3)
+      rows <- idx[keep]
+      data.table(sample_id = sample_codes[rows],
+                 junction = jc_codes[[k]][event_idx[rows]],
+                 junction_ct = ct[keep],
+                 geneSymbol = rmats$geneSymbol[rows],
+                 strand = rmats$strand[rows])
+    }))
+  }))
+
+  # gene and strand are only used in the junction annotation
+  annot_list[[event]] <- unique(jc_df[, .(junction, geneSymbol, strand)])
+  annot_list[[event]][, junction := junction_levels[junction]]
+  jc_df[, c("geneSymbol", "strand") := NULL]
+  jc_list[[event]] <- jc_df
+  level_list[[event]] <- junction_levels
+
+  if (!isTRUE(parallel::mccollect(cache_job)[[1]])) {
+    stop("Could not save the cohort-filtered ", event, " rMATS table.")
+  }
+  rm(rmats, jc_df, jc_codes, event_idx, sample_codes, event_junctions)
   gc()
 }
 
 ### Normalize junction counts
 
-# merge junction dfs across event types
+# merge junction dfs across event types. Junction codes are positions in the
+# sorted junction IDs, so sorting by code gives the order of the IDs
+all_junction_levels <- sort(unique(unlist(level_list, use.names = FALSE)),
+                            method = "radix")
+for (event in names(jc_list)) {
+  codes <- chmatch(level_list[[event]], all_junction_levels)
+  jc_list[[event]][, junction := codes[junction]]
+}
 merged_junction_df <- rbindlist(jc_list)
-setorder(merged_junction_df, sample_id, junction)
+rm(jc_list, level_list)
+gc()
 
 # Load rMATS input read counts to normalize junction counts
 read_cts <- read_tsv(read_file) %>%
   dplyr::mutate(sample_id = str_remove(sample_id, "_[^_]+$"))
+stopifnot(!anyDuplicated(read_cts$sample_id))
+used_reads <- read_cts$used_read_count[match(sample_levels, read_cts$sample_id)]
 
-# operate on merged junction df in ~10M-row chunks. Chunks are split only
-# between samples, so all rows for a sample-junction pair are collapsed
-# together in `generate_norm_junction_mat` (the df is sorted by sample_id).
-chunk_size = 1e7
-
-sample_runs <- rle(merged_junction_df$sample_id)
-sample_chunk_id <- (cumsum(sample_runs$lengths) - sample_runs$lengths) %/% chunk_size + 1
-chunk_idx <- split(seq_len(nrow(merged_junction_df)),
-                   rep(sample_chunk_id, sample_runs$lengths))
-rm(sample_runs, sample_chunk_id)
-
-# create empty list to store junction cpms by chunk
-norm_jc_chunk_list <- list()
-
-# loop through chunks
 print("Normalizing junction counts...")
-system.time({
-  for (i in seq_along(chunk_idx)) {
+# A junction can be reported by more than one rMATS event, including events
+# annotated to different genes (e.g. a readthrough and its parent gene).
+# Keep one row per sample and junction using the max junction count. Gene
+# annotations are retained separately in junction-annot.tsv.gz.
+merged_norm_junction_df <- merged_junction_df[
+  , .(junction_count = max(junction_ct)),
+  keyby = .(sample_id, junction)
+]
+rm(merged_junction_df)
+gc()
 
-    print(glue::glue("processing chunk {i}..."))
-
-    jc_chunk <- merged_junction_df[chunk_idx[[i]],]
-
-    # run `generate_norm_junction_mat` to obtain desired normalized mean cpm matrix
-    norm_jc_chunk_list[[i]] <- generate_norm_junction_mat(jc_chunk,
-                                                          read_cts,
-                                                          group_col = "sample_id")
-
-  }
-})
-
-# merge df list
-merged_norm_junction_df <- bind_rows(norm_jc_chunk_list)
-rm(merged_junction_df, norm_jc_chunk_list, chunk_idx)
+merged_norm_junction_df[, junction_cpm :=
+                          junction_count / used_reads[sample_id] * 1000000]
+merged_norm_junction_df <- merged_norm_junction_df[
+  , .(junction = all_junction_levels[junction],
+      sample_id = sample_levels[sample_id],
+      junction_count, junction_cpm)
+]
+# rows are in sample and junction order; keep sample_id as the table's key
+setkey(merged_norm_junction_df, sample_id)
 gc()
 
 # create junction annotation df
-
 print("creating junction annotation df...")
-system.time({
-  junction_annot_df <- rbindlist(lapply(
-    jc_list,
-    function(jc_df) unique(jc_df[, .(junction, geneSymbol, strand)])
-  )) %>%
-    unique()
+junction_annot_df <- unique(rbindlist(annot_list))
 
-  # separate coordinates into individual columns, splitting each junction once
-  junction_annot_df[, c("chr", "up_jc_start", "up_jc_end",
-                        "down_jc_start", "down_jc_end") :=
-                      tstrsplit(junction, ":|-|_", keep = 1:5)]
+# separate coordinates into individual columns, splitting each junction once
+junction_annot_df[, c("chr", "up_jc_start", "up_jc_end",
+                      "down_jc_start", "down_jc_end") :=
+                    tstrsplit(junction, ":|-|_", keep = 1:5)]
+
+# save junction annotation in a background process
+annot_job <- parallel::mcparallel({
+  write_tsv(junction_annot_df,
+            file.path(results_dir,
+                      "junction-annot.tsv.gz"))
+  TRUE
 })
 
-# save junction annotation
-write_tsv(junction_annot_df,
-          file.path(results_dir,
-                    "junction-annot.tsv.gz"))
-
-# Save merged junction output last; run_module.sh treats its presence as a
-# completed run of this script.
+# Save merged junction output under a temporary name and rename it last;
+# run_module.sh treats its presence as a completed run of this script.
+partial_file <- paste0(norm_junction_file, ".partial")
 arrow::write_parquet(merged_norm_junction_df,
-                     norm_junction_file,
+                     partial_file,
                      compression = "zstd")
+if (!isTRUE(parallel::mccollect(annot_job)[[1]])) {
+  stop("Could not save the junction annotation.")
+}
+invisible(file.rename(partial_file, norm_junction_file))
 
 # print session info
 sessionInfo()

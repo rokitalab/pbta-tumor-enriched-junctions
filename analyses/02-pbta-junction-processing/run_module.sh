@@ -19,7 +19,7 @@ else
 fi
 
 # Create the all-PBTA junction CPM matrix.
-Rscript --vanilla 02-create-all-pbta-junction-cpm-matrix.R
+Rscript --vanilla 02-create-all-pbta-junction-cpm-matrix.R || exit 1
 
 # Correct all-PBTA junction CPMs for RNA library-preparation batch effects.
 # Chunks run in parallel (COMBAT_WORKERS, default 3), so keep each worker's
