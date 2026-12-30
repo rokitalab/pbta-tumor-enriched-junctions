@@ -53,9 +53,9 @@ batch_corrected_pbta_file <- file.path(
 ## Process 50,000 junctions in each chunk to limit peak memory use.
 chunk_size <- 50000L
 long_update_chunk_size <- 10000L
-## Chunks are independent and are corrected in parallel. Each worker needs about
-## 5 GB of memory.
-n_workers <- as.integer(Sys.getenv("COMBAT_WORKERS", unset = "6"))
+## Chunks are independent and are corrected in parallel. 6 workers ran out of
+## memory on a 123 GB machine, on top of the full CPM matrix.
+n_workers <- as.integer(Sys.getenv("COMBAT_WORKERS", unset = "3"))
 
 ## Load the junction CPM matrix and cohort annotations
 message("Loading all-PBTA junction CPM matrix...")

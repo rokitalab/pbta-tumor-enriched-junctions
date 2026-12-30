@@ -43,6 +43,31 @@ rmats_count_cols <- list(
   "A5SS" = c("long_to_flanking_count", "short_to_flanking_count")
 )
 
+# Apply FUN to independent chunks in parallel forked processes, which share the
+# input tables instead of copying them. Results keep the order of X. Set
+# CTRL_WORKERS to change the number of processes (1 = one chunk at a time; use
+# fewer if memory runs out). Stops if any chunk fails or its process is killed.
+chunk_lapply <- function(X, FUN, n_workers = as.integer(Sys.getenv("CTRL_WORKERS", unset = "8"))){
+
+  if (is.na(n_workers) || n_workers < 1L) stop("CTRL_WORKERS must be 1 or more.")
+  if (n_workers == 1L || length(X) < 2L) return(lapply(X, FUN))
+
+  # each result is wrapped in a list so a killed process (NULL) can be told
+  # apart from a chunk that returns NULL
+  res <- suppressWarnings(
+    parallel::mclapply(X, function(x) list(FUN(x)), mc.cores = n_workers,
+                       mc.preschedule = FALSE)
+  )
+  failed <- which(!vapply(res, is.list, logical(1)))
+  if (length(failed) > 0) {
+    msg <- res[[failed[1]]]
+    stop("Chunk ", failed[1], " of ", length(X), " failed: ",
+         if (is.null(msg)) "its process was killed (out of memory? try a lower CTRL_WORKERS)" else msg)
+  }
+  lapply(res, `[[`, 1L)
+
+}
+
 # Load a merged rMATS file, strip the sample ID suffix, filter for the
 # requested samples, and convert start coordinates to one-based.
 # Columns not used for PSI or junction processing are not read, so the sample
@@ -52,8 +77,10 @@ rmats_count_cols <- list(
 # If `cache_file` is given, the sample-filtered table (suffix-free sample IDs,
 # original 0-based start coordinates) is also written there as parquet, for
 # downstream modules (05-summarize-TEJs) to read instead of the full rMATS file.
+# With `cache_in_background = TRUE` a forked process writes it while the script
+# goes on; call `wait_for_cache_files()` before relying on the file.
 load_rmats <- function(file, event_type, sample_ids, keep_used_cols_only = TRUE,
-                       cache_file = NULL){
+                       cache_file = NULL, cache_in_background = FALSE){
   
   read_cols <- names(arrow::open_dataset(file)$schema)
 
@@ -80,7 +107,15 @@ load_rmats <- function(file, event_type, sample_ids, keep_used_cols_only = TRUE,
 
   # save cohort-filtered table before start coordinates are converted
   if (!is.null(cache_file)) {
-    arrow::write_parquet(df, cache_file, compression = "zstd")
+    write_cache <- function() {
+      arrow::write_parquet(df, cache_file, compression = "zstd")
+      TRUE
+    }
+    if (cache_in_background) {
+      cache_jobs[[cache_file]] <- parallel::mcparallel(write_cache())
+    } else {
+      write_cache()
+    }
   }
 
   # `1L` (not `1`) keeps the column integer: adding a double literal would
@@ -94,6 +129,20 @@ load_rmats <- function(file, event_type, sample_ids, keep_used_cols_only = TRUE,
   }
 
   return(df)
+
+}
+
+# background cache file writes started by `load_rmats()`, by file path
+cache_jobs <- new.env()
+
+# Wait for background cache file writes; stops if one failed or was killed.
+wait_for_cache_files <- function(){
+
+  for (cache_file in ls(cache_jobs)) {
+    result <- parallel::mccollect(cache_jobs[[cache_file]])[[1]]
+    rm(list = cache_file, envir = cache_jobs)
+    if (!isTRUE(result)) stop("Could not write ", cache_file, ": ", result)
+  }
 
 }
 
@@ -211,31 +260,60 @@ create_target_df <- function(df){
 
 }
 
-# Extract per-sample junction counts from a raw rMATS data frame, processing
-# rows in chunks to limit peak memory. Each chunk is run through
-# `define_junctions_targets()` and `create_junction_df()`; the resulting
-# long-form junction tables are bound together.
-extract_junctions_in_chunks <- function(df, event_type, chunk_size = 1e7){
+# Integer index of the unique splice event of each row (chr, strand and all
+# event coordinates). Ordering the rows is slow for large tables, so calculate
+# this once per event type and pass it as `event_idx` to `create_psi_df()`,
+# `add_star_psi_fill()` and `extract_junctions_in_chunks()`.
+rmats_event_index <- function(df, event_type){
+
+  frankv(df, cols = c("chr", "strand", rmats_event_coord_cols[[event_type]]),
+         ties.method = "dense")
+
+}
+
+# Extract per-sample junction counts (sample_id, junction, junction_ct) from a
+# `load_rmats()` table. Junction IDs are built once per unique event with
+# `define_junctions_targets()` and stored as a factor, so sample rows hold
+# integers instead of strings. Rows are in the order of running
+# `create_junction_df()` on `chunk_size` input rows at a time.
+extract_junctions_in_chunks <- function(df, event_type, chunk_size = 1e7,
+                                        event_idx = rmats_event_index(df, event_type)){
 
   n <- nrow(df)
   starts <- seq(1, n, by = chunk_size)
-  chunk_list <- vector("list", length(starts))
 
   print(glue::glue("Extracting {event_type} junctions in {length(starts)} chunk(s)..."))
 
-  for (i in seq_along(starts)) {
+  first_row <- which(!duplicated(event_idx))
+  events <- define_junctions_targets(df[first_row], event_type = event_type)
+  # junction ID columns, in the order of their count columns
+  jc_cols <- grep("_jc$", names(events), value = TRUE)
+  count_cols <- rmats_count_cols[[event_type]]
+  junction_levels <- unique(na.omit(unlist(events[, jc_cols, with = FALSE],
+                                           use.names = FALSE)))
 
-    idx <- starts[[i]]:min(starts[[i]] + chunk_size - 1, n)
+  # junction code of each event index, for each junction column
+  jc_codes <- lapply(jc_cols, function(jc) {
+    codes <- integer(max(event_idx, 0L))
+    codes[event_idx[first_row]] <- chmatch(events[[jc]], junction_levels)
+    codes
+  })
 
-    chunk_df <- define_junctions_targets(df[idx, ],
-                                         event_type = event_type)
+  chunk_list <- lapply(starts, function(s) {
+    idx <- s:min(s + chunk_size - 1, n)
+    chunk_event_idx <- event_idx[idx]
+    chunk_ids <- df$sample_id[idx]
+    rbindlist(lapply(seq_along(jc_cols), function(k) {
+      data.table(sample_id = chunk_ids,
+                 junction = jc_codes[[k]][chunk_event_idx],
+                 junction_ct = df[[count_cols[[k]]]][idx])
+    }))
+  })
 
-    chunk_list[[i]] <- create_junction_df(chunk_df,
-                                          event_type = event_type)
-
-  }
-
-  rbindlist(chunk_list, use.names = TRUE)
+  junction_df <- rbindlist(chunk_list)
+  setattr(junction_df$junction, "levels", junction_levels)
+  setattr(junction_df$junction, "class", "factor")
+  junction_df
 
 }
 
@@ -782,8 +860,16 @@ summarize_junction_sets_in_chunks <- function(junction_df,
   # radix-sorting and grouping millions of integers is far cheaper than doing
   # the same on character vectors. Levels are sorted lexicographically so the
   # integer order matches the string order, preserving output row order.
-  junction_levels <- sort(unique(junction_df$junction), method = "radix")
-  junction_df[, junction := chmatch(junction, junction_levels)]
+  if (is.factor(junction_df$junction)) {
+    factor_levels <- levels(junction_df$junction)
+    used <- tabulate(junction_df$junction, length(factor_levels)) > 0L
+    junction_levels <- sort(factor_levels[used], method = "radix")
+    level_codes <- chmatch(factor_levels, junction_levels)
+    junction_df[, junction := level_codes[as.integer(junction)]]
+  } else {
+    junction_levels <- sort(unique(junction_df$junction), method = "radix")
+    junction_df[, junction := chmatch(junction, junction_levels)]
+  }
   setkey(junction_df, junction)
 
   is_star_set <- vapply(sample_sets, function(x) isTRUE(x$star_fill), logical(1))
@@ -820,7 +906,7 @@ summarize_junction_sets_in_chunks <- function(junction_df,
   if (any(is_star_set)) {
     print("Estimating per-sample STAR scale factors...")
     star_ids <- unique(unlist(set_sample_ids))
-    ratio_list <- lapply(seq_along(chunk_starts), function(i) {
+    ratio_list <- chunk_lapply(seq_along(chunk_starts), function(i) {
       chunk_df <- junction_df[.(chunk_junction_ids(i)), nomatch = 0L][sample_id %chin% star_ids]
       star_scale_chunk_ratios(compute_junction_cpm(chunk_df, read_cts),
                               sample_ids = star_ids, star_fill = star_fill)
@@ -829,18 +915,16 @@ summarize_junction_sets_in_chunks <- function(junction_df,
     rm(ratio_list)
   }
 
-  mat_lists <- lapply(sample_sets, function(x) list(ct = vector("list", length(chunk_starts)),
-                                                     sd = vector("list", length(chunk_starts)),
-                                                     diag = vector("list", length(chunk_starts))))
-
-  for (i in seq_along(chunk_starts)) {
+  # Second pass: one list(ct, sd, diag) per chunk and sample set
+  chunk_mats <- chunk_lapply(seq_along(chunk_starts), function(i) {
 
     chunk_cpm <- compute_junction_cpm(junction_df[.(chunk_junction_ids(i)), nomatch = 0L],
                                       read_cts)
 
-    for (set in names(sample_sets)) {
+    lapply(setNames(names(sample_sets), names(sample_sets)), function(set) {
 
       set_cpm <- chunk_cpm
+      diag <- NULL
       if (is_star_set[[set]]) {
         filled <- fill_junction_cpm_from_star(chunk_cpm,
                                               sample_ids = set_sample_ids[[set]],
@@ -848,9 +932,7 @@ summarize_junction_sets_in_chunks <- function(junction_df,
                                               read_cts = read_cts,
                                               star_scale = star_scale)
         set_cpm <- filled$cpm
-        mat_lists[[set]]$diag[[i]] <- star_fill_chunk_diagnostics(filled$grid,
-                                                                  filled$cpm,
-                                                                  set_groups[[set]])
+        diag <- star_fill_chunk_diagnostics(filled$grid, filled$cpm, set_groups[[set]])
         rm(filled)
       }
 
@@ -859,11 +941,11 @@ summarize_junction_sets_in_chunks <- function(junction_df,
                                      group_col = sample_sets[[set]]$group_col,
                                      id_col = id_col,
                                      summary_fun = if (is.null(sample_sets[[set]]$summary_fun)) "mean" else sample_sets[[set]]$summary_fun)
-      mat_lists[[set]]$ct[[i]] <- mats$ct
-      mat_lists[[set]]$sd[[i]] <- mats$sd
-    }
+      list(ct = mats$ct, sd = mats$sd, diag = diag)
 
-  }
+    })
+
+  })
 
   # groups with no data in a chunk are absent from that chunk's matrix, so
   # fill missing columns with NA and restore a consistent column order
@@ -875,11 +957,11 @@ summarize_junction_sets_in_chunks <- function(junction_df,
     mat
   }
 
-  lapply(setNames(names(mat_lists), names(mat_lists)), function(set) {
-    x <- mat_lists[[set]]
-    list(ct = bind_chunks(x$ct),
-         sd = bind_chunks(x$sd),
-         diag = if (is_star_set[[set]]) summarize_star_fill_diagnostics(x$diag, junction_levels,
+  lapply(setNames(names(sample_sets), names(sample_sets)), function(set) {
+    x <- lapply(chunk_mats, `[[`, set)
+    list(ct = bind_chunks(lapply(x, `[[`, "ct")),
+         sd = bind_chunks(lapply(x, `[[`, "sd")),
+         diag = if (is_star_set[[set]]) summarize_star_fill_diagnostics(lapply(x, `[[`, "diag"), junction_levels,
                                                                         star_fill, star_scale) else NULL)
   })
 
@@ -935,16 +1017,14 @@ make_splice_ids <- function(events, event_type){
 # splice_id strings are built once per unique event and joined back onto the
 # sample rows, rather than pasted for every sample x event row.
 # Build once per event type and reuse for every grouping via `summarize_psi()`.
-create_psi_df <- function(df, event_type){
+create_psi_df <- function(df, event_type, event_idx = rmats_event_index(df, event_type)){
   
   df <- as.data.table(df)
   
   key_cols <- c("chr", "strand", rmats_event_coord_cols[[event_type]])
   
-  # Assign each row an integer event index with a single ordering pass, then
-  # build splice IDs only on the unique events and index them back onto the
+  # Build splice IDs only on the unique events and index them back onto the
   # sample rows (avoids a costly join on all key columns).
-  event_idx <- frankv(df, cols = key_cols, ties.method = "dense")
   first_row <- !duplicated(event_idx)
   events <- df[first_row, key_cols, with = FALSE]
   events_pos <- event_idx[first_row]
@@ -1044,7 +1124,8 @@ star_psi_event_types <- c("SE", "A3SS", "A5SS")
 #      rows = data.table(event, sample_id, psi, inc_ct, skip_ct)),
 # with junction IDs in the "chr:a-b_c-d" form used by the junction matrices
 # (upstream exon first by genomic position).
-star_psi_inputs <- function(df, event_type, sample_ids){
+star_psi_inputs <- function(df, event_type, sample_ids,
+                            event_idx = rmats_event_index(df, event_type)){
 
   if (!event_type %in% star_psi_event_types) {
     stop("STAR PSI is only calculated for SE, A3SS and A5SS events.")
@@ -1055,7 +1136,6 @@ star_psi_inputs <- function(df, event_type, sample_ids){
   count_cols <- rmats_count_cols[[event_type]]
 
   in_set <- df$sample_id %chin% sample_ids
-  event_idx <- frankv(df, cols = key_cols, ties.method = "dense")
   keep <- unique(event_idx[in_set])
   first_row <- !duplicated(event_idx) & event_idx %in% keep
   events <- df[first_row, key_cols, with = FALSE]
@@ -1156,16 +1236,17 @@ star_psi_grid <- function(inputs, event_ids, sample_ids, star_fill, junction_lev
 #              `create_psi_df()` table before `summarize_psi()`,
 #              event = per-event diagnostics, sample = per-sample cell sources).
 fill_psi_from_star <- function(df, event_type, sample_ids, star_df, min_reads = 8L,
-                               event_chunk_size = 5e4L){
+                               event_chunk_size = 5e4L,
+                               event_idx = rmats_event_index(df, event_type)){
 
-  inputs <- star_psi_inputs(df, event_type, sample_ids)
+  inputs <- star_psi_inputs(df, event_type, sample_ids, event_idx)
   junction_levels <- unique(na.omit(c(inputs$events$inc1_jc, inputs$events$inc2_jc,
                                       inputs$events$skip_jc)))
   star_fill <- prepare_star_fill(star_df[sample_id %chin% sample_ids], junction_levels)
 
   event_ids <- inputs$events$event
   starts <- seq.int(1L, length(event_ids), by = event_chunk_size)
-  out <- lapply(starts, function(s) {
+  out <- chunk_lapply(starts, function(s) {
     g <- star_psi_grid(inputs, event_ids[s:min(s + event_chunk_size - 1L, length(event_ids))],
                        sample_ids, star_fill, junction_levels)
     star_ok <- g[, !is.na(star_reads) & star_reads >= min_reads]
@@ -1234,14 +1315,15 @@ psi_star_fill_settings <- function(results_dir){
 # Append STAR-filled PSIs for `sample_ids` to a `create_psi_df()` table.
 # Returns list(psi_df, diag); RI events (and a disabled fill) return the table
 # unchanged with diag = NULL.
-add_star_psi_fill <- function(psi_df, rmats_df, event_type, sample_ids, star_df, settings){
+add_star_psi_fill <- function(psi_df, rmats_df, event_type, sample_ids, star_df, settings,
+                              event_idx = rmats_event_index(rmats_df, event_type)){
 
   if (!settings$on || !event_type %in% star_psi_event_types) {
     return(list(psi_df = psi_df, diag = NULL))
   }
   print(glue::glue("Filling {event_type} PSI from STAR (>= {settings$min_reads} reads)..."))
   res <- fill_psi_from_star(rmats_df, event_type, sample_ids, star_df,
-                            min_reads = settings$min_reads)
+                            min_reads = settings$min_reads, event_idx = event_idx)
   print(glue::glue("  {nrow(res$fill)} sample x event PSIs filled from STAR"))
   list(psi_df = rbind(psi_df, res$fill), diag = res[c("event", "sample")])
 

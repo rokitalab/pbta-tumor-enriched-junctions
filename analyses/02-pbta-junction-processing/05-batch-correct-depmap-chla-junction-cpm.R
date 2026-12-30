@@ -160,16 +160,24 @@ for (src in names(sources)) {
     eligible <- rowSums(observed[, batch == "PBTA"]) >= min_non_na_values &
       row_varies(pbta_chunk) &
       full_rank[match(pattern, pattern[first])]
-    if (sum(eligible) < 2L) return(NULL)
+    if (sum(eligible) < 2L) return(list(NULL))
 
     fit <- suppressMessages(sva::ComBat(dat[eligible, ], batch = batch, mod = mod,
                                         ref.batch = "PBTA",
                                         mean.only = mean_only))
-    round(fit[, ids, drop = FALSE], 5)
+    list(round(fit[, ids, drop = FALSE], 5))
   }, mc.cores = n_workers, mc.preschedule = FALSE)
 
   failed <- vapply(chunk_results, inherits, logical(1), what = "try-error")
   if (any(failed)) stop("ComBat failed for ", src, ": ", chunk_results[[which(failed)[1]]])
+  ## a killed worker returns NULL; without this check its junctions would be
+  ## reported as uncorrected
+  killed <- vapply(chunk_results, is.null, logical(1))
+  if (any(killed)) {
+    stop("ComBat failed for ", src, ": ", sum(killed), " worker(s) were killed ",
+         "(out of memory? try a lower COMBAT_WORKERS)")
+  }
+  chunk_results <- lapply(chunk_results, `[[`, 1L)
 
   ## ComBat can return NaN where a prior fit fails; never save these as corrected
   fit <- do.call(rbind, unname(chunk_results))

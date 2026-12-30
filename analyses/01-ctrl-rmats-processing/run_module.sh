@@ -13,14 +13,17 @@ fi
 
 status=0
 
+# The scripts below are not faster with parallel chunks and use up to 4 times
+# the memory, which the GTEx script needs
+
 # Generate Evo-devo matrices
-Rscript --vanilla 02-create-evodevo-matrices.R || status=1
+CTRL_WORKERS=1 Rscript --vanilla 02-create-evodevo-matrices.R || status=1
 
 # Generate pediatric brain matrices
-Rscript --vanilla 03-create-pedbrain-matrices.R || status=1
+CTRL_WORKERS=1 Rscript --vanilla 03-create-pedbrain-matrices.R || status=1
 
 # Generate pediatric brain cell type matrices
-Rscript --vanilla 04-create-brain-celltype-matrices.R || status=1
+CTRL_WORKERS=1 Rscript --vanilla 04-create-brain-celltype-matrices.R || status=1
 
 if [ -n "$gtex_pid" ]; then
     wait "$gtex_pid" || status=1

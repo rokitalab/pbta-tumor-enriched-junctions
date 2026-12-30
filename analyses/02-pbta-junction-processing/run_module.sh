@@ -22,7 +22,7 @@ fi
 Rscript --vanilla 02-create-all-pbta-junction-cpm-matrix.R
 
 # Correct all-PBTA junction CPMs for RNA library-preparation batch effects.
-# Chunks run in parallel (COMBAT_WORKERS, default 6), so keep each worker's
+# Chunks run in parallel (COMBAT_WORKERS, default 3), so keep each worker's
 # linear algebra single-threaded.
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
   Rscript --vanilla 03-batch-correct-all-pbta-junction-cpm.R || exit 1
