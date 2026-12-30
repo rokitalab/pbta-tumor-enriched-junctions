@@ -33,8 +33,10 @@ library(tidyverse)
 library(stringr)
 library(data.table)
 
-# use all available cores for data.table operations (default is 50%)
-setDTthreads(0)
+# use 75% of the cores for data.table operations (default is 50%). Its sorts slow
+# down several-fold when they have to share cores, so leave some for the
+# background cache file writes and the module's other scripts
+setDTthreads(percent = 75)
 
 ### Set directory paths
 root_dir <- rprojroot::find_root(rprojroot::has_dir(".git"))
@@ -151,18 +153,23 @@ for (event in names(gtex_rmats_files)) {
                          event_type = event,
                          sample_ids = all_gtex_ids,
                          cache_file = file.path(ctrl_rmats_dir,
-                                                glue::glue("gtex-cohort-filtered-rmats_{event}.parquet")))
+                                                glue::glue("gtex-cohort-filtered-rmats_{event}.parquet")),
+                         cache_in_background = TRUE)
   # A3SS/A5SS PSI = long / (long + short) (see apply_psi_definition())
   rmats_df <- apply_psi_definition(rmats_df, event)
 
+  # order rows by splice event once; used for PSIs and junctions
+  event_idx <- rmats_event_index(rmats_df, event)
+
   # Build long-form PSI table once, then create average psi matrices
   # (splice event ids x groups) for each sample set
-  psi_df <- create_psi_df(rmats_df, event_type = event)
+  psi_df <- create_psi_df(rmats_df, event_type = event, event_idx = event_idx)
 
   # optionally fill brain sample PSIs without an rMATS PSI from STAR; the
   # appended rows are brain samples only, so non-brain summaries are unchanged
   psi_fill <- add_star_psi_fill(psi_df, rmats_df, event, sample_ids = gtex_brain_ids,
-                                star_df = star_df, settings = psi_star_fill)
+                                star_df = star_df, settings = psi_star_fill,
+                                event_idx = event_idx)
   psi_fill_diag[[event]] <- psi_fill$diag
 
   for (set in names(sample_sets)) {
@@ -179,18 +186,17 @@ for (event in names(gtex_rmats_files)) {
   # sample x junction), processing the rMATS rows in chunks
   event_junction_df <- extract_junctions_in_chunks(rmats_df,
                                                    event_type = event,
-                                                   chunk_size = rmats_chunk_size)
+                                                   chunk_size = rmats_chunk_size,
+                                                   event_idx = event_idx)
 
-  rm(rmats_df)
+  rm(rmats_df, event_idx)
   gc()
-
-  # gene symbol is not used in junction summaries; drop to reduce memory
-  event_junction_df[, geneSymbol := NULL]
 
   # keep one junction table for all samples; sample sets are separated when
   # summarizing, so per-sample CPM is calculated once for all samples
   junction_list[[event]] <- event_junction_df
   rm(event_junction_df)
+  wait_for_cache_files()
   gc()
 
 }

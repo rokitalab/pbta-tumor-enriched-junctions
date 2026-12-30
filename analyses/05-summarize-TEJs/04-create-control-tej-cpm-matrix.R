@@ -6,7 +6,8 @@
 
 # This script performs the following:
 # - loads cohort-filtered control rMATS parquet files (written by
-#   01-ctrl-rmats-processing), reading only rows for control cohort samples
+#   01-ctrl-rmats-processing), reading only rows for control cohort samples that
+#   may hold a recurrent TEJ
 # - pulls splice event junction coordinates, keeps recurrent TEJs (matched by
 #   junction only, not gene symbol) and normalizes against rMATS input reads
 # - fills junction/sample values that rMATS did not report from STAR unique
@@ -166,6 +167,40 @@ hist_cohort_names <- c("GTEx" = "GTEx",
                        "Pedbrain" = "Pediatric brain",
                        "Celltype" = "Pediatric brain cell type")
 
+# Most rMATS records hold no recurrent TEJ. A junction ID is
+# "{chr}:{start}-{end}_{start}-{end}", and its first end is one of the event's
+# coordinates below, so DuckDB reads only records with a TEJ's first end on a
+# TEJ chromosome. This keeps some records without a TEJ; those are removed by the
+# exact junction match after the junctions are built.
+tej_chrs <- unique(str_remove(recur_tej_df$junction, ":.*"))
+tej_ends <- unique(as.integer(str_match(recur_tej_df$junction,
+                                        "^[^:]+:[^-]+-([^_]+)_")[, 2]))
+if (anyNA(tej_ends)) {
+  stop("Recurrent TEJ junction IDs are not {chr}:{start}-{end}_{start}-{end}.")
+}
+# `downstreamES + 1`: starts are 0-based in the files and 1-based in the IDs
+junction_end_cols <- list("SE" = c("upstreamEE", "exonEnd"),
+                          "RI" = c("upstreamEE", "downstreamES + 1"),
+                          "A3SS" = c("flankingEE", "longExonEnd", "shortEE"),
+                          "A5SS" = c("flankingEE", "longExonEnd", "shortEE"))
+
+con <- DBI::dbConnect(duckdb::duckdb())
+DBI::dbWriteTable(con, "tej_chrs", data.frame(chr = tej_chrs))
+DBI::dbWriteTable(con, "tej_ends", data.frame(tej_end = tej_ends))
+
+read_tej_rmats <- function(file, event, sample_ids) {
+  duckdb::duckdb_register(con, "cohort_samples", data.frame(sample_id = sample_ids))
+  on.exit(duckdb::duckdb_unregister(con, "cohort_samples"))
+  has_tej_end <- paste0(junction_end_cols[[event]],
+                        " IN (SELECT tej_end FROM tej_ends)", collapse = " OR ")
+  as.data.table(DBI::dbGetQuery(con, paste0(
+    "SELECT * FROM read_parquet(", DBI::dbQuoteString(con, file), ")",
+    " WHERE sample_id IN (SELECT sample_id FROM cohort_samples)",
+    " AND chr IN (SELECT chr FROM tej_chrs)",
+    " AND (", has_tej_end, ")"
+  )))
+}
+
 cohort_jc_list <- list()
 
 for (cohort in names(cohort_list)){
@@ -187,13 +222,9 @@ for (cohort in names(cohort_list)){
   for (event in names(file_list)){
     
     print(glue::glue("loading {cohort} {event} rmats..."))
-    # filter for cohort samples while reading. Rows are not filtered by gene:
-    # rMATS can report the same junction under different gene symbols, so TEJs
-    # are matched by junction below.
-    rmats <- open_dataset(file_list[[event]]) %>%
-      dplyr::filter(sample_id %in% cohort_ids) %>%
-      dplyr::collect() %>%
-      as.data.table()
+    # Rows are not filtered by gene: rMATS can report the same junction under
+    # different gene symbols, so TEJs are matched by junction below.
+    rmats <- read_tej_rmats(file_list[[event]], event, cohort_ids)
     
     n <- nrow(rmats)
     chunk_size = 1e7
@@ -228,6 +259,8 @@ for (cohort in names(cohort_list)){
   cohort_jc_list[[cohort]] <- bind_rows(jc_list)
   
 }
+
+DBI::dbDisconnect(con, shutdown = TRUE)
 
 print("Merging cohorts...")
 merged_ctrl_tej_df <- cohort_jc_list[["GTEx"]] %>%

@@ -13,7 +13,7 @@ bash run_module.sh
 
 ## Folder content
 * `run_module.sh` shell script to run analysis
-* `01-get-junction-counts.R` extract junction counts for PBTA cohort samples from the rMATS files (read once per event type), save cohort-filtered rMATS tables as parquet for modules 04 and 05, save the unfiltered junction counts for script 02, and normalize junctions with >= 3 reads by sample input-read count.
+* `01-get-junction-counts.R` extract junction counts for PBTA cohort samples from the rMATS files (read once per event type), save cohort-filtered rMATS tables as parquet for modules 04 and 05, save the unfiltered junction counts for script 02, and normalize junctions with >= 3 reads by sample input-read count. Set `JUNCTION_WORKERS` to change the number of processes that write the unfiltered counts (default 6).
 * `02-create-all-pbta-junction-cpm-matrix.R` create an all-PBTA junction CPM matrix from the unfiltered cohort junction counts written by script 01, restricted to junctions in the normalized PBTA junction table and excluding junctions expressed above the CPM cutoff in normal control cohorts.
 * `03-batch-correct-all-pbta-junction-cpm.R` correct all-PBTA junction CPMs for RNA library-preparation batch effects using ComBat.
 * `04-process-depmap-chla-junctions.R` build metadata for the DepMap and CHLA ATRT cell lines (the two solid tumors in the input files are excluded), save their rMATS tables in the PBTA format, and calculate CPMs for junctions in the all-PBTA matrix.

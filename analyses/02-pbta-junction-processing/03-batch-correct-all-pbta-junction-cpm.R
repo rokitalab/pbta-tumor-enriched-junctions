@@ -52,7 +52,9 @@ batch_corrected_pbta_file <- file.path(
 
 ## Process 50,000 junctions in each chunk to limit peak memory use.
 chunk_size <- 50000L
-long_update_chunk_size <- 10000L
+## Chunks are independent and are corrected in parallel. 6 workers ran out of
+## memory on a 123 GB machine, on top of the full CPM matrix.
+n_workers <- as.integer(Sys.getenv("COMBAT_WORKERS", unset = "3"))
 
 ## Load the junction CPM matrix and cohort annotations
 message("Loading all-PBTA junction CPM matrix...")
@@ -182,38 +184,29 @@ combat_eligible_rows <- function(log2_cpm_mat, batches, combat_design) {
   eligible
 }
 
-## Identify rows eligible for batch correction. Calculate non-missing counts
-## in blocks to avoid allocating a full logical matrix. Ineligible rows are
-## retained in the final matrix without batch correction.
-filter_chunk_size <- 10000L
-filter_starts <- seq.int(1L, length(junction_indices), by = filter_chunk_size)
-keep_rows <- logical(length(junction_indices))
-
+## Identify rows eligible for batch correction, one sample column at a time to
+## avoid allocating a full logical matrix. Ineligible rows are retained in the
+## final matrix without batch correction.
 message(
   "Identifying junctions with at least ", min_non_na_values,
   " non-NA CPM values and at least ", min_non_na_per_batch,
   " non-NA values in every RNA-library batch for ComBat..."
 )
-for (i in seq_along(filter_starts)) {
-  start <- filter_starts[[i]]
-  end <- min(start + filter_chunk_size - 1L, length(junction_indices))
-  row_indices <- junction_indices[start:end]
-  cpm_filter_chunk <- as.matrix(junction_cpm[row_indices, ..sample_ids])
-  total_non_na <- rowSums(!is.na(cpm_filter_chunk))
-  batch_non_na <- vapply(
-    batches,
-    function(sample_indices) {
-      rowSums(!is.na(cpm_filter_chunk[, sample_indices, drop = FALSE]))
-    },
-    numeric(nrow(cpm_filter_chunk))
-  )
-  keep_rows[start:end] <- total_non_na >= min_non_na_values &
-    rowSums(batch_non_na >= min_non_na_per_batch) == length(batches)
+total_non_na <- integer(nrow(junction_cpm))
+enough_per_batch <- rep(TRUE, nrow(junction_cpm))
+for (sample_indices in batches) {
+  batch_non_na <- integer(nrow(junction_cpm))
+  for (sample_id in sample_ids[sample_indices]) {
+    batch_non_na <- batch_non_na + !is.na(junction_cpm[[sample_id]])
+  }
+  total_non_na <- total_non_na + batch_non_na
+  enough_per_batch <- enough_per_batch & batch_non_na >= min_non_na_per_batch
 }
+keep_rows <- (total_non_na >= min_non_na_values & enough_per_batch)[junction_indices]
 
 n_ineligible <- sum(!keep_rows)
 combat_junction_indices <- junction_indices[keep_rows]
-rm(keep_rows, cpm_filter_chunk)
+rm(keep_rows, total_non_na, enough_per_batch, batch_non_na)
 gc()
 
 message(
@@ -222,29 +215,20 @@ message(
   " ineligible junctions will remain uncorrected."
 )
 
-## Convert the input matrix to the output scale in place. This establishes the
-## correct uncorrected value for every junction without allocating a second
-## full junction-by-sample matrix.
-all_row_starts <- seq.int(1L, nrow(junction_cpm), by = chunk_size)
-message(
-  "Converting all junction CPMs to log2(CPM + 1) in ",
-  length(all_row_starts), " chunk(s)..."
-)
-for (i in seq_along(all_row_starts)) {
-  start <- all_row_starts[[i]]
-  end <- min(start + chunk_size - 1L, nrow(junction_cpm))
-  row_indices <- start:end
-  log2_cpm_chunk <- log2(as.matrix(junction_cpm[row_indices, ..sample_ids]) + 1)
-  junction_cpm[row_indices, (sample_ids) := data.table::as.data.table(log2_cpm_chunk)]
-  rm(log2_cpm_chunk)
-  gc()
+## Convert the input matrix to the output scale one column at a time. This
+## establishes the correct uncorrected value for every junction without
+## allocating a second full junction-by-sample matrix.
+message("Converting all junction CPMs to log2(CPM + 1)...")
+for (sample_id in sample_ids) {
+  data.table::set(junction_cpm, j = sample_id,
+                  value = log2(junction_cpm[[sample_id]] + 1))
 }
+invisible(gc())
 
 ## Run ComBat separately for eligible junction chunks. Corrected values are
 ## written back into junction_cpm immediately, so neither a second complete
-## matrix nor a list of all ComBat chunks is retained in memory. Save only the
-## corrected rows temporarily; they are later used to update the long-form
-## table after the complete matrix has been released.
+## matrix nor a list of all ComBat chunks is retained in memory. Corrected rows
+## are recorded, to update the long-form table from the matrix later.
 ## Randomizing combat_junction_indices makes each chunk broadly representative.
 n_junctions <- length(combat_junction_indices)
 chunk_starts <- if (n_junctions) {
@@ -252,24 +236,19 @@ chunk_starts <- if (n_junctions) {
 } else {
   integer()
 }
-correction_chunk_dir <- tempfile("pbta-combat-correction-chunks-")
-dir.create(correction_chunk_dir)
-correction_chunk_files <- character()
+is_corrected <- logical(nrow(junction_cpm))
 
 message(
   "Batch-correcting ", n_junctions, " junctions in ",
   length(chunk_starts), " chunk(s) of up to ", chunk_size, " rows..."
 )
 
-for (i in seq_along(chunk_starts)) {
+## Correct one chunk; returns the corrected values of its eligible rows.
+correct_chunk <- function(i) {
   start <- chunk_starts[[i]]
   end <- min(start + chunk_size - 1L, n_junctions)
   row_indices <- combat_junction_indices[start:end]
-  message(
-    "Processing chunk ", i, "/", length(chunk_starts),
-    " (", length(row_indices), " randomized junctions)..."
-  )
-  
+
   log2_cpm_chunk <- as.matrix(junction_cpm[row_indices, ..sample_ids])
   storage.mode(log2_cpm_chunk) <- "double"
   eligible_rows <- combat_eligible_rows(
@@ -277,50 +256,68 @@ for (i in seq_along(chunk_starts)) {
     batches,
     combat_design
   )
-  
+
+  corrected <- NULL
   if (any(eligible_rows)) {
-    corrected_log2_chunk <- round(sva::ComBat(
+    corrected <- round(sva::ComBat(
       dat = log2_cpm_chunk[eligible_rows, , drop = FALSE],
       batch = batch,
       mod = combat_mod,
       par.prior = TRUE
     ), 5)
-    
-    ## Update the final matrix in place and stage only genuinely corrected
-    ## rows for the later long-form CPM update.
-    corrected_row_indices <- row_indices[eligible_rows]
-    junction_cpm[
-      corrected_row_indices,
-      (sample_ids) := data.table::as.data.table(corrected_log2_chunk)
-    ]
-    
-    corrected_chunk_dt <- data.table::as.data.table(corrected_log2_chunk)
-    data.table::setnames(corrected_chunk_dt, sample_ids)
-    corrected_chunk_dt[, junction := junction_cpm$junction[corrected_row_indices]]
-    data.table::setcolorder(corrected_chunk_dt, c("junction", sample_ids))
-    correction_chunk_file <- file.path(
-      correction_chunk_dir,
-      sprintf("combat-corrected-%05d.parquet", i)
-    )
-    arrow::write_parquet(corrected_chunk_dt, correction_chunk_file, compression = "zstd")
-    correction_chunk_files <- c(correction_chunk_files, correction_chunk_file)
-    rm(corrected_log2_chunk, corrected_row_indices, corrected_chunk_dt)
   }
-  if (any(!eligible_rows)) {
-    message(
-      "Leaving ", sum(!eligible_rows), " junctions uncorrected because ",
-      "at least one library batch has zero within-batch variance or the ",
-      "observed samples do not provide a full-rank ComBat design."
-    )
+
+  list(row_indices = row_indices[eligible_rows],
+       corrected = corrected,
+       n_uncorrected = sum(!eligible_rows))
+}
+
+## Chunks are run in groups of n_workers, so at most that many corrected chunks
+## are held in memory. Only this process changes junction_cpm.
+chunk_groups <- split(seq_along(chunk_starts),
+                      (seq_along(chunk_starts) - 1L) %/% n_workers)
+
+for (chunk_group in chunk_groups) {
+  message(
+    "Processing chunk(s) ", paste(range(chunk_group), collapse = "-"), "/",
+    length(chunk_starts), "..."
+  )
+  group_results <- parallel::mclapply(chunk_group, correct_chunk,
+                                      mc.cores = n_workers,
+                                      mc.preschedule = FALSE)
+
+  for (k in seq_along(chunk_group)) {
+    i <- chunk_group[[k]]
+    result <- group_results[[k]]
+    ## a worker that fails returns an error, one that is killed returns NULL
+    if (!is.list(result)) {
+      stop("ComBat failed for chunk ", i, ": ",
+           if (is.null(result)) "the worker was killed (out of memory?)" else result)
+    }
+
+    if (!is.null(result$corrected)) {
+      for (column in seq_along(sample_ids)) {
+        data.table::set(junction_cpm, i = result$row_indices,
+                        j = sample_ids[[column]],
+                        value = result$corrected[, column])
+      }
+      is_corrected[result$row_indices] <- TRUE
+    }
+    if (result$n_uncorrected > 0L) {
+      message(
+        "Chunk ", i, ": leaving ", result$n_uncorrected, " junctions uncorrected ",
+        "because at least one library batch has zero within-batch variance or ",
+        "the observed samples do not provide a full-rank ComBat design."
+      )
+    }
   }
-  
-  rm(log2_cpm_chunk, eligible_rows)
+
+  rm(group_results, result)
   gc()
 }
 
 message("Saving ComBat-corrected log2 CPM matrix...")
 arrow::write_parquet(junction_cpm, output_file, compression = "zstd")
-rm(junction_cpm)
 gc()
 
 ## Replace the long-form PBTA junction CPM values with their ComBat-corrected
@@ -338,48 +335,39 @@ if (!all(required_pbta_columns %in% names(pbta_merged))) {
   )
 }
 
+## Sort by junction and sample. Integer codes of the sorted IDs give the same
+## order as the IDs and are much faster to sort.
+junction_levels <- sort(unique(pbta_merged$junction), method = "radix")
+sample_levels <- sort(unique(pbta_merged$sample_id), method = "radix")
+pbta_merged[, `:=`(junction_code = data.table::chmatch(junction, junction_levels),
+                   sample_code = data.table::chmatch(sample_id, sample_levels))]
+data.table::setkey(pbta_merged, sample_code)
+
 ## The original long-form table already contains the correct values for every
-## uncorrected row. Update it only with corrected junction chunks, avoiding a
-## full melt of the complete CPM matrix.
-message("Replacing corrected PBTA junction CPMs in chunks...")
-data.table::setkey(pbta_merged, junction, sample_id)
-for (i in seq_along(correction_chunk_files)) {
-  message("Updating corrected junction chunk ", i, "/", length(correction_chunk_files), "...")
-  corrected_chunk_dt <- data.table::as.data.table(arrow::read_parquet(correction_chunk_files[[i]]))
-  long_update_starts <- seq.int(
-    1L,
-    nrow(corrected_chunk_dt),
-    by = long_update_chunk_size
-  )
-  for (start in long_update_starts) {
-    end <- min(start + long_update_chunk_size - 1L, nrow(corrected_chunk_dt))
-    corrected_update_dt <- data.table::copy(corrected_chunk_dt[start:end])
-    corrected_update_dt[, (sample_ids) := lapply(
-      .SD,
-      function(x) round(pmax(2^x - 1, 0), 5)
-    ), .SDcols = sample_ids]
-    corrected_cpm_long <- data.table::melt(
-      corrected_update_dt,
-      id.vars = "junction",
-      variable.name = "sample_id",
-      value.name = "batch_corrected_junction_cpm",
-      na.rm = TRUE,
-      variable.factor = FALSE
-    )
-    data.table::setkey(corrected_cpm_long, junction, sample_id)
-    pbta_merged[corrected_cpm_long,
-                junction_cpm := i.batch_corrected_junction_cpm,
-                on = .(junction, sample_id)]
-    rm(corrected_update_dt, corrected_cpm_long)
-    gc()
-  }
-  rm(corrected_chunk_dt, long_update_starts)
-  gc()
+## uncorrected row. Replace only corrected junctions, one sample at a time, by
+## looking up each record's row in the corrected matrix.
+message("Replacing corrected PBTA junction CPMs...")
+matrix_row <- data.table::chmatch(junction_levels, junction_cpm$junction)
+matrix_row[!is_corrected[matrix_row]] <- NA_integer_
+sample_rows <- pbta_merged[, .(start = .I[1L], n = .N), by = sample_code]
+for (i in seq_len(nrow(sample_rows))) {
+  sample_id <- sample_levels[[sample_rows$sample_code[[i]]]]
+  if (!sample_id %in% sample_ids) next
+  rows <- seq.int(sample_rows$start[[i]], length.out = sample_rows$n[[i]])
+  corrected_log2 <- junction_cpm[[sample_id]][matrix_row[pbta_merged$junction_code[rows]]]
+  has_value <- !is.na(corrected_log2)
+  data.table::set(pbta_merged, i = rows[has_value], j = "junction_cpm",
+                  value = round(pmax(2^corrected_log2[has_value] - 1, 0), 5))
 }
+rm(junction_cpm)
+invisible(gc())
+
+data.table::setkey(pbta_merged, junction_code, sample_code)
+pbta_merged[, c("junction_code", "sample_code") := NULL]
+## the codes were in ID order, so the table is sorted by its IDs
+data.table::setattr(pbta_merged, "sorted", c("junction", "sample_id"))
 
 message("Saving PBTA junction table with batch-corrected CPMs...")
 arrow::write_parquet(pbta_merged, batch_corrected_pbta_file, compression = "zstd")
-
-unlink(correction_chunk_dir, recursive = TRUE)
 
 sessionInfo()
